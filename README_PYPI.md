@@ -37,8 +37,8 @@ https://github.com/yihe-csu/stEDGE_Tutorials
 - Edge-guided reconstruction of fine-grained spatial domains
 - Boundary probability and transition interface analysis
 - Multiscale hierarchy construction across fine, domain, and coarse levels
-- Tree-guided spatial gene program interpretation
-- Applications to Visium, Slide-seqV2, Xenium, and other spatial transcriptomics data
+- Tree-guided spatial gene program interpretation (`mode="enhanced"` default in v1.2.0, with `mode="legacy"` preserved)
+- Scalable O(KN) low-rank consensus modeling and platform presets (`StEDGE.from_preset(...)`) for Stereo-seq, Visium, Slide-seqV2, and Xenium
 
 ## Citation
 

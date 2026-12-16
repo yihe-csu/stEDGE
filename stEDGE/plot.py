@@ -12,16 +12,13 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import scanpy as sc
-import stEDGE
-from matplotlib import cm
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize, to_rgb
 from matplotlib.ticker import MaxNLocator
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
-from scipy.interpolate import UnivariateSpline
 from sklearn.metrics import davies_bouldin_score
 
-from . import TGL_module
+from . import TGL_module, utils
 
 
 # =============================================================================
@@ -166,17 +163,27 @@ def plot_cluster_count_resolution(
 
     clusters_df = pd.DataFrame(adata.obsm[clusters_key])
 
-    def _parse_resolution(col):
+    valid_cols = []
+    resolutions = []
+    for c in clusters_df.columns:
+        parts = str(c).split("_")
+        if len(parts) < 2:
+            continue
         try:
-            return float(str(col).split("_")[1])
-        except Exception as e:
-            raise ValueError(
-                f"Cannot parse resolution from column '{col}'. "
-                "Expected format like 'leiden_0.1'."
-            ) from e
+            resolutions.append(float(parts[1]))
+            valid_cols.append(c)
+        except ValueError:
+            # Skip non-resolution summary columns such as 'leiden_con'
+            continue
 
-    resolutions = np.array([_parse_resolution(c) for c in clusters_df.columns])
-    n_clusters = np.array([clusters_df[c].nunique() for c in clusters_df.columns])
+    if not valid_cols:
+        raise ValueError(
+            f"No resolution columns found in '{clusters_key}'. "
+            "Expected column names like 'leiden_0.10'."
+        )
+
+    resolutions = np.array(resolutions, dtype=float)
+    n_clusters = np.array([clusters_df[c].nunique() for c in valid_cols])
 
     order = np.argsort(resolutions)
     resolutions = resolutions[order]
@@ -900,16 +907,16 @@ def batch_detect_and_plot(
     saved_paths = []
 
     for th_inner in th_range:
-        stEDGE.utils.detect_new_domains_from_unassigned(
+        utils.detect_new_domains_from_unassigned(
             adata,
-            th_inner=float(th_inner),
+            con_th_inner=float(th_inner),
             min_size=min_size,
             con_region_key=con_region_key,
         )
         with plt.rc_context({"figure.figsize": figsize}):
             sc.pl.spatial(
                 adata,
-                color="con_region",
+                color=con_region_key,
                 cmap="inferno",
                 title=[f"th_inner_{th_inner:.1f}"],
                 alpha=1,
@@ -1076,7 +1083,7 @@ def plot_domain_graph(
             dti_vals[np.isnan(dti_vals)] = fill
         dti_min, dti_max = dti_vals.min(), dti_vals.max()
         node_color_vals_num = (dti_vals - dti_min) / (dti_max - dti_min) if dti_max > dti_min else np.zeros_like(dti_vals)
-        cmap = cm.get_cmap("inferno")
+        cmap = plt.get_cmap("inferno")
         node_colors = node_color_vals_num
         rgba = cmap(node_color_vals_num)
         show_colorbar = True
@@ -1207,7 +1214,10 @@ def plot_domain_boundary_graph(
 
     G = nx.Graph()
     for _, row in boundary_strength.iterrows():
-        G.add_edge(str(row["domain_a"]), str(row["domain_b"]), weight=float(row["strength"]))
+        da, db = str(row["domain_a"]), str(row["domain_b"])
+        if da == "__placeholder__" or db == "__placeholder__":
+            continue
+        G.add_edge(da, db, weight=float(row["strength"]))
 
     if G.number_of_edges() == 0:
         print("boundary_strength contains no edges to draw.")
@@ -1768,13 +1778,13 @@ def plot_domain_tree_spatial(
 
         colors = {0: "#2E8B57", 1: "#E47734", 2: "#6A5ACD"}
 
-        for nid, (nx, ny) in pos.items():
+        for nid, (node_x, node_y) in pos.items():
             if nid.startswith("C|"):
-                lvl, col = 0, "domain_coarse"
+                lvl, col = 0, c_col
                 label = nid.split("|", 1)[1]
                 edge_id = f"coarse:{label}"
             elif nid.startswith("D|"):
-                lvl, col = 1, "domain"
+                lvl, col = 1, d_col
                 label = nid.split("|", 1)[1]
                 edge_id = f"domain:{label}"
             else:
@@ -1784,7 +1794,7 @@ def plot_domain_tree_spatial(
 
             sub_ax = inset_axes(
                 ax, width="100%", height="100%",
-                bbox_to_anchor=(nx - inset_size / 2, ny - inset_size / 2, inset_size, inset_size),
+                bbox_to_anchor=(node_x - inset_size / 2, node_y - inset_size / 2, inset_size, inset_size),
                 bbox_transform=ax.transData, borderpad=0
             )
 
@@ -1815,7 +1825,7 @@ def plot_domain_tree_spatial(
             current_fs = fontsize if len(s_label) <= 2 else max(6, fontsize - 2)
 
             ax.text(
-                nx, ny+1.8, s_label, ha="center", va="center", color="white",
+                node_x, node_y + 1.8, s_label, ha="center", va="center", color="white",
                 fontsize=11, fontweight="bold", zorder=10,
                 bbox=dict(boxstyle="circle,pad=0.28", fc=colors.get(lvl, "black"), ec="black", lw=0.6, alpha=0.95)
             )

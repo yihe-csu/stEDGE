@@ -1,0 +1,16 @@
+include LICENSE
+include README.md
+include README_PYPI.md
+include CHANGELOG.md
+include requirements.txt
+include pyproject.toml
+include setup.py
+recursive-include stEDGE *.py
+recursive-include tests *.py
+prune docs
+prune demo
+prune Dataset
+prune dist
+prune .claude
+prune .vscode
+prune .pytest_cache

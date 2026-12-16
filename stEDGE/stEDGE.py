@@ -22,19 +22,18 @@ Typical usage::
     import stEDGE
 
     stedge = stEDGE.StEDGE(output_dir="./results", verbose=True)
-    adata = stedge.run_full_pipeline(adata)
+    result = stedge.run_full_pipeline(adata)
 
-Or call stages individually::
+Or with a platform preset::
 
-    adata = stedge.run_stage1(adata, resolution_range=(0.1, 2, 0.1))
-    adata = stedge.run_stage2(adata, seed_quantile=0.15)
-    adata = stedge.run_stage3(adata, min_gain=1.0)
-    gene_tree = stedge.run_stage4(adata, lam=0.2)
+    stedge = stEDGE.StEDGE.from_preset("visium", output_dir="./results")
+    result = stedge.run_full_pipeline(adata)
 """
 
 from __future__ import annotations
 
 import os
+import warnings
 from typing import Any, Dict, Optional, Tuple
 
 import pandas as pd
@@ -55,11 +54,20 @@ DEFAULTS_STAGE1 = dict(
     method="leiden",
     resolution_range=(0.1, 2.0, 0.1),
     n_neighbors=15,
+    graph_key=None,
     use_rep="X_pca",
+    metric="cosine",
+    random_state=0,
     n_jobs=-1,
-    leiden_flavor="igraph",
-    clustering_backend  = "loky",
-    consensus_backend = "loky",
+    leiden_flavor="leidenalg",
+    leiden_iterations=2,
+    clustering_backend="threading",
+    consensus_backend="threading",
+    store_dense="auto",
+    max_dense_n=25000,
+    use_memmap=False,
+    memmap_path=None,
+    zero_diagonal=True,
     # ---- boundary probability ----
     boundary_n_neighbors=7,
 )
@@ -71,20 +79,29 @@ DEFAULTS_STAGE2 = dict(
     min_seed_size=5,
     # ---- region growing (Eq. 4-5) ----
     global_thr_k=0.25,
+    jump_thr=None,
+    jump_thr_quantile=0.95,
     use_global_cap=True,
     hole_fill=True,
     hole_fill_thr="global",
+    save_log=False,
     grad_k=12,
     grad_norm=False,
+    grad_smooth=False,
     # ---- consensus propagation (Eq. 6) ----
     con_th=0.7,
     detect_unassigned=True,
     con_th_inner=0.7,
     con_min_size=20,
+    spatial_n_neighbors=9,
+    split_sparse_components=True,
+    min_component_density=0.5,
+    min_bridge_fraction=0.05,
     # ---- label propagation ----
     lp_n_components=50,
     lp_n_neighbors=7,
     spatial_weight=0.3,
+    lp_use_rep="X_pca",
     # ---- ablation (internal / experimental) ----
     ablation=None,
 )
@@ -100,11 +117,16 @@ DEFAULTS_STAGE3 = dict(
     w_dti=0.5,
     w_boundary=0.5,
     target_n_domains=None,
+    recompute_post=True,
     # ---- boundary strength ----
     boundary_n_neighbors=6,
     # ---- coarse-domain discovery ----
+    min_sim_threshold=None,
     min_sim_quantile=0.5,
     coarse_resolution=1.0,
+    coarse_n_target=None,
+    random_state=0,
+    similarity_norm="mass",
 )
 
 DEFAULTS_STAGE4 = dict(
@@ -117,7 +139,38 @@ DEFAULTS_STAGE4 = dict(
     top_n=50,
     random_state=0,
     use_tree=True,
+    mode="enhanced",
+    class_balanced=True,
+    save_outputs=True,
 )
+
+# Platform presets aligned with README & paper benchmarks
+PLATFORM_PRESETS: Dict[str, Dict[int, Dict[str, Any]]] = {
+    "stereo-seq": {
+        1: dict(resolution_range=(1.0, 3.0, 0.1), n_neighbors=13, boundary_n_neighbors=7),
+        2: dict(seed_quantile=0.45, seed_n_neighbors=6, min_seed_size=5, global_thr_k=0.45, con_th=0.6, con_min_size=20),
+        3: dict(min_sim_quantile=0.95, coarse_resolution=1.0),
+        4: dict(lam=0.1, lam_excl=0.1),
+    },
+    "visium": {
+        1: dict(resolution_range=(0.1, 2.0, 0.1), n_neighbors=15, boundary_n_neighbors=7),
+        2: dict(seed_quantile=0.35, seed_n_neighbors=6, min_seed_size=0, global_thr_k=0.45, con_th=0.7, con_min_size=5),
+        3: dict(min_sim_quantile=0.8, coarse_resolution=1.0),
+        4: dict(lam=0.2, lam_excl=0.1),
+    },
+    "slide-seqv2": {
+        1: dict(resolution_range=(0.1, 1.0, 0.1), n_neighbors=15, boundary_n_neighbors=7),
+        2: dict(seed_quantile=0.15, seed_n_neighbors=6, min_seed_size=40, global_thr_k=0.45, con_th=0.7, con_min_size=50),
+        3: dict(min_sim_quantile=0.8, coarse_resolution=1.0),
+        4: dict(lam=0.2, lam_excl=0.1),
+    },
+    "xenium": {
+        1: dict(resolution_range=(0.1, 1.0, 0.1), n_neighbors=15, boundary_n_neighbors=15),
+        2: dict(seed_quantile=0.05, seed_n_neighbors=15, min_seed_size=140, global_thr_k=0.45, con_th=0.6, con_th_inner=0.6, con_min_size=80),
+        3: dict(min_sim_quantile=0.8, coarse_resolution=1.0),
+        4: dict(lam=0.2, lam_excl=0.1),
+    },
+}
 
 
 # ============================================================================
@@ -136,21 +189,61 @@ class StEDGE:
         Whether to print progress messages.
     """
 
-    # Defaults (overridable per-call via kwargs)
-    defaults_stage1 = DEFAULTS_STAGE1.copy()
-    defaults_stage2 = DEFAULTS_STAGE2.copy()
-    defaults_stage3 = DEFAULTS_STAGE3.copy()
-    defaults_stage4 = DEFAULTS_STAGE4.copy()
-
     def __init__(self, output_dir: str = "./stEDGE_output", verbose: bool = True):
         self.output_dir = output_dir
         self.verbose = verbose
-        os.makedirs(self.output_dir, exist_ok=True)
+        # Instance-level defaults so set_defaults() never mutates other instances
+        self.defaults_stage1 = DEFAULTS_STAGE1.copy()
+        self.defaults_stage2 = DEFAULTS_STAGE2.copy()
+        self.defaults_stage3 = DEFAULTS_STAGE3.copy()
+        self.defaults_stage4 = DEFAULTS_STAGE4.copy()
+        self.gene_tree = None
+        if self.output_dir is not None:
+            os.makedirs(self.output_dir, exist_ok=True)
 
-    def _merge(self, defaults: dict, kwargs: dict) -> dict:
-        """Return a merged parameter dict (kwargs override defaults)."""
+    @classmethod
+    def from_preset(
+        cls,
+        platform: str,
+        output_dir: str = "./stEDGE_output",
+        verbose: bool = True,
+    ) -> "StEDGE":
+        """Create an ``StEDGE`` instance pre-configured for a spatial platform.
+
+        Parameters
+        ----------
+        platform : {"stereo-seq", "visium", "slide-seqv2", "xenium"}
+            Spatial transcriptomics platform preset (case-insensitive).
+        output_dir : str
+            Root directory for outputs.
+        verbose : bool
+            Whether to print progress messages.
+        """
+        key = platform.strip().lower().replace("_", "-").replace("10x ", "")
+        if key not in PLATFORM_PRESETS:
+            valid = ", ".join(sorted(PLATFORM_PRESETS.keys()))
+            raise ValueError(f"Unknown platform preset {platform!r}. Choose from: {valid}.")
+        inst = cls(output_dir=output_dir, verbose=verbose)
+        for stage, overrides in PLATFORM_PRESETS[key].items():
+            inst.set_defaults(stage, **overrides)
+        return inst
+
+    def _merge(self, defaults: dict, kwargs: dict, stage_name: str = "") -> dict:
+        """Merge kwargs over defaults and warn on unrecognized parameter names."""
         merged = defaults.copy()
-        merged.update({k: v for k, v in kwargs.items() if k in defaults})
+        unknown = []
+        for k, v in kwargs.items():
+            if k in defaults:
+                merged[k] = v
+            else:
+                unknown.append(k)
+        if unknown:
+            warnings.warn(
+                f"Ignoring unrecognized parameter(s) in {stage_name or 'StEDGE'}: {unknown}. "
+                f"Valid keys: {sorted(defaults.keys())}",
+                UserWarning,
+                stacklevel=3,
+            )
         return merged
 
     # ------------------------------------------------------------------
@@ -158,35 +251,8 @@ class StEDGE:
     # ------------------------------------------------------------------
 
     def run_stage1(self, adata: sc.AnnData, **kwargs) -> sc.AnnData:
-        """Consensus-based boundary modeling.
-
-        Computes a multi-resolution consensus matrix and derives a continuous
-        boundary probability field p_edge (Eqs. 1-2 in Methods).
-
-        Parameters
-        ----------
-        adata : AnnData
-            Must contain ``.X``, ``obsm["X_pca"]``, and ``obsm["spatial"]``.
-        method : str
-            Clustering method: ``"leiden"`` or ``"kmeans"``.
-        resolution_range : tuple
-            (start, stop, step) for the resolution grid.
-        n_neighbors : int
-            Number of neighbours for the expression graph.
-        use_rep : str
-            Key in ``obsm`` for the input representation.
-        n_jobs : int
-            Number of parallel workers (-1 = all cores).
-        boundary_n_neighbors : int
-            Number of spatial neighbours for the boundary likelihood window.
-
-        Returns
-        -------
-        adata : AnnData
-            Modified in-place with ``obsm["consensus_freq"]`` and
-            ``obs["p_edge"]``.
-        """
-        p = self._merge(self.defaults_stage1, kwargs)
+        """Consensus-based boundary modeling (Eqs. 1–2 in Methods)."""
+        p = self._merge(self.defaults_stage1, kwargs, stage_name="run_stage1")
 
         if self.verbose:
             print("=" * 60)
@@ -199,11 +265,20 @@ class StEDGE:
             method=p["method"],
             resolution_range=p["resolution_range"],
             n_neighbors=p["n_neighbors"],
+            graph_key=p["graph_key"],
             use_rep=p["use_rep"],
+            metric=p["metric"],
+            random_state=p["random_state"],
             clustering_backend=p["clustering_backend"],
             consensus_backend=p["consensus_backend"],
             n_jobs=p["n_jobs"],
             leiden_flavor=p["leiden_flavor"],
+            leiden_iterations=p["leiden_iterations"],
+            store_dense=p["store_dense"],
+            max_dense_n=p["max_dense_n"],
+            use_memmap=p["use_memmap"],
+            memmap_path=p["memmap_path"],
+            zero_diagonal=p["zero_diagonal"],
         )
 
         if self.verbose:
@@ -215,7 +290,7 @@ class StEDGE:
         )
 
         if self.verbose:
-            print(f"  Stage 1 complete — p_edge stored in adata.obs['p_edge'].\n")
+            print("  Stage 1 complete — p_edge stored in adata.obs['p_edge'].\n")
 
         return adata
 
@@ -224,59 +299,8 @@ class StEDGE:
     # ------------------------------------------------------------------
 
     def run_stage2(self, adata: sc.AnnData, **kwargs) -> sc.AnnData:
-        """Edge-guided fine-domain discovery.
-
-        Detects stable seed regions in low-boundary areas, performs competitive
-        boundary-preserving region growing, propagates domains via consensus
-        support, and completes fine-domain labels via spatially constrained
-        label propagation (Eqs. 3-6 in Methods).
-
-        Parameters
-        ----------
-        adata : AnnData
-            Must contain ``obsm["consensus_freq"]``, ``obs["p_edge"]``, and
-            ``obsm["spatial"]``.
-        seed_quantile : float
-            Fraction of lowest-p_edge spots used as seed candidates.
-        seed_n_neighbors : int
-            Spatial neighbours for the seed connectivity graph.
-        min_seed_size : int
-            Minimum seed size to retain.
-        global_thr_k : float
-            IQR multiplier for the global boundary threshold (Eq. 5).
-        use_global_cap : bool
-            Cap per-seed thresholds at the global threshold.
-        hole_fill : bool
-            Fill isolated unlabeled holes after region growing.
-        hole_fill_thr : str
-            ``"global"`` or ``"seed"``.
-        grad_k : int
-            Number of spatial neighbours for gradient estimation (Eq. 4).
-        grad_norm : bool
-            Whether to standardise coordinates before gradient estimation.
-        con_th : float
-            Consensus-support threshold for domain propagation (Eq. 6).
-        detect_unassigned : bool
-            Whether to detect new domains from remaining unassigned spots.
-        con_th_inner : float
-            Consensus threshold for new-domain detection.
-        con_min_size : int
-            Minimum size for new domains.
-        lp_n_components : int
-            PCA components for label propagation.
-        lp_n_neighbors : int
-            kNN neighbours for label propagation.
-        spatial_weight : float
-            Weight of spatial coordinates relative to expression PCs.
-        ablation : str or None
-            Experimental: skip or replace a sub-step for ablation studies.
-
-        Returns
-        -------
-        adata : AnnData
-            Modified in-place with ``obs["fine"]`` and intermediate columns.
-        """
-        p = self._merge(self.defaults_stage2, kwargs)
+        """Edge-guided fine-domain discovery (Eqs. 3–6 in Methods)."""
+        p = self._merge(self.defaults_stage2, kwargs, stage_name="run_stage2")
         ablation = p.pop("ablation")
 
         if self.verbose:
@@ -312,14 +336,18 @@ class StEDGE:
                     adata,
                     k=p["grad_k"],
                     norm=p["grad_norm"],
+                    smooth=p["grad_smooth"],
                 )
                 utils.region_growing_segmentation(
                     adata,
                     output_dir=self.output_dir,
                     global_thr_k=p["global_thr_k"],
+                    jump_thr=p["jump_thr"],
+                    jump_thr_quantile=p["jump_thr_quantile"],
                     use_global_cap=p["use_global_cap"],
                     hole_fill=p["hole_fill"],
                     hole_fill_thr=p["hole_fill_thr"],
+                    save_log=p["save_log"],
                 )
             else:
                 self._log("  Detecting seed regions ...")
@@ -342,12 +370,18 @@ class StEDGE:
             detect_unassigned=p["detect_unassigned"],
             con_th_inner=p["con_th_inner"],
             min_size=p["con_min_size"],
+            spatial_n_neighbors=p["spatial_n_neighbors"],
+            split_sparse_components=p["split_sparse_components"],
+            min_component_density=p["min_component_density"],
+            min_bridge_fraction=p["min_bridge_fraction"],
         )
 
         # ---- label propagation → fine ----
         if ablation == "no_label_prop":
             self._log("  [ABLATION] Skipping label propagation; using con_region as fine.")
-            adata.obs["fine"] = adata.obs["con_region"].astype(int).astype("category")
+            adata.obs["fine"] = (
+                adata.obs["con_region"].astype(int).astype("category").cat.rename_categories(str)
+            )
         elif ablation == "label_spreading":
             self._log("  Completing fine labels via label spreading ...")
             utils.label_spreading_with_pca(
@@ -355,6 +389,7 @@ class StEDGE:
                 n_components=p["lp_n_components"],
                 n_neighbors=p["lp_n_neighbors"],
                 spatial_weight=p["spatial_weight"],
+                use_rep=p["lp_use_rep"],
             )
         else:
             self._log("  Completing fine labels via label propagation ...")
@@ -363,6 +398,7 @@ class StEDGE:
                 n_components=p["lp_n_components"],
                 n_neighbors=p["lp_n_neighbors"],
                 spatial_weight=p["spatial_weight"],
+                use_rep=p["lp_use_rep"],
             )
 
         if self.verbose:
@@ -376,44 +412,8 @@ class StEDGE:
     # ------------------------------------------------------------------
 
     def run_stage3(self, adata: sc.AnnData, **kwargs) -> sc.AnnData:
-        """Transition-aware hierarchical refinement of spatial domains.
-
-        Computes domain transition indices (DTI), inter-domain similarity and
-        boundary strength, then performs DTI-guided merging and coarse-domain
-        discovery (Eqs. 7-10 in Methods).
-
-        Parameters
-        ----------
-        adata : AnnData
-            Must contain ``obs["fine"]``, ``obsm["consensus_freq"]``.
-        domain_key : str
-            Key in ``obs`` for the input fine-domain labels.
-        new_domain_key : str
-            Key for the merged domain labels.
-        min_gain : float
-            Minimum z-scored composite gain to accept a merge (Eq. 10).
-        w_sim : float
-            Weight for similarity in the merge score.
-        w_dti : float
-            Weight for DTI complement (stability) in the merge score.
-        w_boundary : float
-            Weight for boundary strength (subtractive) in the merge score.
-        target_n_domains : int or None
-            Stop merging when this many clusters remain.
-        boundary_n_neighbors : int
-            Spatial neighbours for domain adjacency.
-        min_sim_quantile : float
-            Adaptive edge-pruning quantile for coarse-domain graph.
-        coarse_resolution : float
-            Leiden resolution for coarse-domain discovery.
-
-        Returns
-        -------
-        adata : AnnData
-            Modified in-place with ``obs["domain"]``, ``obs["domain_coarse"]``,
-            DTI/TS columns, and similarity/adjacency entries in ``uns``.
-        """
-        p = self._merge(self.defaults_stage3, kwargs)
+        """Transition-aware hierarchical refinement of spatial domains (Eqs. 7–10)."""
+        p = self._merge(self.defaults_stage3, kwargs, stage_name="run_stage3")
 
         if self.verbose:
             print("=" * 60)
@@ -432,6 +432,7 @@ class StEDGE:
         utils.compute_domain_sim(
             adata,
             domain_key=p["domain_key"],
+            norm=p["similarity_norm"],
         )
 
         # ---- 3) spatial adjacency & boundary strength ----
@@ -454,15 +455,28 @@ class StEDGE:
             w_dti=p["w_dti"],
             w_boundary=p["w_boundary"],
             target_n_domains=p["target_n_domains"],
+            recompute_post=p["recompute_post"],
+            similarity_norm=p["similarity_norm"],
         )
+
+        # ---- 4b) post-merge domain boundary strength ----
+        if p["recompute_post"]:
+            utils.compute_domain_adjacency(
+                adata,
+                domain_key=p["new_domain_key"],
+                n_neighbors=p["boundary_n_neighbors"],
+            )
 
         # ---- 5) coarse-domain discovery ----
         self._log("  Discovering coarse domains ...")
         utils.search_coarse_domains(
             adata,
             domain_key=p["new_domain_key"],
+            min_sim_threshold=p["min_sim_threshold"],
             min_sim_quantile=p["min_sim_quantile"],
             resolution=p["coarse_resolution"],
+            n_target=p["coarse_n_target"],
+            random_state=p["random_state"],
         )
 
         if self.verbose:
@@ -477,52 +491,21 @@ class StEDGE:
     # ------------------------------------------------------------------
 
     def run_stage4(self, adata: sc.AnnData, **kwargs) -> dict:
-        """Tree-guided multiscale gene attribution.
-
-        Constructs node-split tasks from the three-level hierarchy, optimises a
-        coefficient matrix under tree-group lasso and exclusive-lasso penalties,
-        and returns per-edge / per-node / global gene rankings (Eqs. 14-18).
-
-        Parameters
-        ----------
-        adata : AnnData
-            Must contain ``obs["fine"]``, ``uns["domain_map"]``,
-            ``uns["domain_coarse_map"]``, and a log-normalised ``.X``.
-        max_genes : int or None
-            Number of highly variable genes to retain.
-        lam : float
-            Tree-group lasso regularisation strength.
-        lam_excl : float
-            Exclusive-lasso regularisation strength.
-        max_iter : int
-            Maximum proximal-gradient iterations.
-        tol : float
-            Convergence tolerance on relative objective change.
-        step_size : float or None
-            Gradient step size (auto-estimated if None).
-        top_n : int
-            Number of top genes in rankings.
-        random_state : int
-            Random seed.
-        use_tree : bool
-            If False, use flat-mode (single task group).
-
-        Returns
-        -------
-        gene_tree : dict
-            Keys: ``global``, ``node_rank``, ``edge_rank``, ``edge_rank_bc``,
-            ``W``, ``task_info``, ``groups``, ``lambdas``, ``history``.
-        """
-        p = self._merge(self.defaults_stage4, kwargs)
+        """Tree-guided multiscale gene attribution (Eqs. 11–15)."""
+        verbose_override = kwargs.pop("verbose", self.verbose)
+        p = self._merge(self.defaults_stage4, kwargs, stage_name="run_stage4")
 
         if self.verbose:
             print("=" * 60)
             print("  Stage 4 — Tree-guided multiscale gene attribution")
             print("=" * 60)
-            print(f"  Optimising {p['max_genes']} genes, lam={p['lam']}, "
-                  f"lam_excl={p['lam_excl']}, max_iter={p['max_iter']} ...")
+            print(
+                f"  Optimising {p['max_genes']} genes, lam={p['lam']}, "
+                f"lam_excl={p['lam_excl']}, max_iter={p['max_iter']}, "
+                f"mode={p['mode']} ..."
+            )
 
-        out_dir = os.path.join(self.output_dir, "stage4_gene_tree")
+        out_dir = os.path.join(self.output_dir, "stage4_gene_tree") if p["save_outputs"] else None
 
         gene_tree = TGL_module.rank_multiscale_genes_tree(
             adata,
@@ -535,16 +518,20 @@ class StEDGE:
             step_size=p["step_size"],
             top_n=p["top_n"],
             random_state=p["random_state"],
-            verbose=p.get("verbose", self.verbose),
+            verbose=verbose_override,
             use_tree=p["use_tree"],
+            mode=p["mode"],
+            class_balanced=p["class_balanced"],
         )
 
         self.gene_tree = gene_tree
 
         if self.verbose:
             n_edges = len(gene_tree.get("edge_rank", {}))
-            print(f"  Stage 4 complete — {n_edges} edge programs, "
-                  f"gene_tree stored in self.gene_tree.\n")
+            print(
+                f"  Stage 4 complete — {n_edges} edge programs, "
+                "gene_tree stored in self.gene_tree.\n"
+            )
 
         return gene_tree
 
@@ -561,36 +548,19 @@ class StEDGE:
         stage3_kwargs: Optional[Dict[str, Any]] = None,
         stage4_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Run the full stEDGE pipeline (or a subset of stages).
-
-        Parameters
-        ----------
-        adata : AnnData
-            Input data with ``.X``, ``obsm["X_pca"]``, ``obsm["spatial"]``.
-        stages : tuple
-            Which stages to run, e.g. ``(1, 2)`` for fine domains only.
-        stage1_kwargs : dict or None
-            Extra parameters for Stage 1.
-        stage2_kwargs : dict or None
-            Extra parameters for Stage 2.
-        stage3_kwargs : dict or None
-            Extra parameters for Stage 3.
-        stage4_kwargs : dict or None
-            Extra parameters for Stage 4.
-
-        Returns
-        -------
-        results : dict
-            ``{"adata": adata, "gene_tree": gene_tree_or_None}``.
-        """
+        """Run the full stEDGE pipeline (or a subset of stages)."""
         if self.verbose:
             print("=" * 60)
             print("  stEDGE — Full pipeline")
             print("=" * 60)
 
         gene_tree = None
-        s1, s2, s3, s4 = (stage1_kwargs or {}), (stage2_kwargs or {}), \
-                          (stage3_kwargs or {}), (stage4_kwargs or {})
+        s1, s2, s3, s4 = (
+            (stage1_kwargs or {}),
+            (stage2_kwargs or {}),
+            (stage3_kwargs or {}),
+            (stage4_kwargs or {}),
+        )
 
         if 1 in stages:
             self.run_stage1(adata, **s1)
@@ -613,15 +583,7 @@ class StEDGE:
     # ------------------------------------------------------------------
 
     def set_defaults(self, stage: int, **kwargs) -> None:
-        """Update the default parameters for a given stage.
-
-        Parameters
-        ----------
-        stage : int
-            Stage number (1-4).
-        **kwargs
-            Parameter overrides for that stage.
-        """
+        """Update the default parameters for a given stage on this instance."""
         target = {
             1: self.defaults_stage1,
             2: self.defaults_stage2,
@@ -630,6 +592,13 @@ class StEDGE:
         }.get(stage)
         if target is None:
             raise ValueError(f"stage must be 1-4, got {stage}")
+        unknown = [k for k in kwargs if k not in target]
+        if unknown:
+            warnings.warn(
+                f"Setting unrecognized parameter(s) on stage {stage}: {unknown}",
+                UserWarning,
+                stacklevel=2,
+            )
         target.update(kwargs)
 
     # ------------------------------------------------------------------
@@ -642,9 +611,12 @@ class StEDGE:
             adata, output_dir=self.output_dir, **kwargs,
         )
         plot.plot_spatial(
-            adata, colors=["p_edge", "a_p_edge"],
-            spot_size=spot_size, cmap="inferno",
-            output_dir=self.output_dir, **kwargs,
+            adata,
+            colors=["p_edge", "a_p_edge"],
+            spot_size=spot_size,
+            cmap="inferno",
+            output_dir=self.output_dir,
+            **kwargs,
         )
         plot.plot_p_edge_distribution(
             adata, output_dir=self.output_dir, **kwargs,
@@ -652,64 +624,76 @@ class StEDGE:
 
     def plot_stage2(self, adata: sc.AnnData, spot_size: float = 100, **kwargs):
         """Plot Stage 2 diagnostics: seeds, region_label, gradient, fine."""
-        for key, legend in [("labeled_seeds", "right"),
-                            ("region_label", "right margin"),
-                            ("con_region", "right margin")]:
+        for key in ("labeled_seeds", "region_label", "con_region"):
             if key in adata.obs:
                 plot.plot_spatial(
-                    adata, colors=[key], spot_size=spot_size,
-                    legend_loc=legend if legend != "right" else None,
-                    colorbar_loc=legend if legend == "right" else None,
-                    output_dir=self.output_dir, **kwargs,
+                    adata,
+                    colors=[key],
+                    spot_size=spot_size,
+                    legend_loc="right margin",
+                    colorbar_loc=None,
+                    output_dir=self.output_dir,
+                    **kwargs,
                 )
         if "grad_p_edge" in adata.obsm:
             plot.plot_gradient_field(adata, output_dir=self.output_dir, **kwargs)
             plot.plot_gradient_magnitude(adata, output_dir=self.output_dir, **kwargs)
         if "fine" in adata.obs:
             plot.plot_spatial(
-                adata, colors=["fine"], spot_size=spot_size,
-                colorbar_loc=None, legend_loc="right margin",
-                output_dir=self.output_dir, **kwargs,
+                adata,
+                colors=["fine"],
+                spot_size=spot_size,
+                colorbar_loc=None,
+                legend_loc="right margin",
+                output_dir=self.output_dir,
+                **kwargs,
             )
 
     def plot_stage3(self, adata: sc.AnnData, spot_size: float = 100, **kwargs):
         """Plot Stage 3 diagnostics: DTI, domain/coarse spatial, graph, tree."""
-        # DTI / TS spatial
         for prefix in ["fine", "domain"]:
             for suffix in ["_DTI", "_TS"]:
                 col = f"{prefix}{suffix}"
                 if col in adata.obs:
                     plot.plot_spatial(
-                        adata, colors=[col], spot_size=spot_size,
-                        cmap="inferno", output_dir=self.output_dir, **kwargs,
+                        adata,
+                        colors=[col],
+                        spot_size=spot_size,
+                        cmap="inferno",
+                        output_dir=self.output_dir,
+                        **kwargs,
                     )
-        # Domain and coarse spatial
         for key in ["domain", "domain_coarse"]:
             if key in adata.obs:
                 plot.plot_spatial(
-                    adata, colors=[key], spot_size=spot_size,
-                    colorbar_loc=None, legend_loc="right margin",
-                    output_dir=self.output_dir, **kwargs,
+                    adata,
+                    colors=[key],
+                    spot_size=spot_size,
+                    colorbar_loc=None,
+                    legend_loc="right margin",
+                    output_dir=self.output_dir,
+                    **kwargs,
                 )
-        # Domain graph and tree
         if "domain" in adata.obs:
             plot.plot_domain_graph(
-                adata, domain_key="domain", color_mode="dti",
-                output_dir=self.output_dir, **kwargs,
+                adata,
+                domain_key="domain",
+                color_mode="dti",
+                output_dir=self.output_dir,
+                **kwargs,
             )
             plot.plot_domain_tree(
-                adata, output_dir=self.output_dir, **kwargs,
+                adata,
+                output_dir=self.output_dir,
+                **kwargs,
             )
 
     def plot_stage4(self, adata: sc.AnnData, gene_tree: dict = None, **kwargs):
-        """Plot Stage 4 diagnostics: global gene bar chart, spatial module score."""
+        """Plot Stage 4 diagnostics."""
         if gene_tree is None:
             gene_tree = getattr(self, "gene_tree", None)
         if gene_tree is None:
             raise ValueError("gene_tree not provided and not found in self.gene_tree.")
-        from . import TGL_module
-        # Global gene bar chart is lightweight matplotlib; spatial score
-        # requires TGL_module.  Pass through for manual control.
         TGL_module.batch_plot_gene_tree_results(
             adata, gene_tree, base_out_dir=self.output_dir, **kwargs,
         )

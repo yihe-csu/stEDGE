@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68,<77", "wheel"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "stEDGE"
-version = "1.1.2"
+version = "1.2.0"
 description = "Edge-guided multiscale reconstruction of hierarchical spatial domains and transition interfaces in spatial transcriptomics"
 readme = "README_PYPI.md"
 requires-python = ">=3.10"
@@ -45,7 +45,6 @@ dependencies = [
     "networkx>=3.0",
     "igraph>=0.11",
     "leidenalg>=0.10",
-    "POT>=0.9",
     "joblib>=1.3",
     "tqdm>=4.66",
     "kneed>=0.8",

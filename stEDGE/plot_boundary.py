@@ -23,10 +23,11 @@ def prepare_interface_data(adata, belt_indices, gene_name):
     expr : np.ndarray
     """
     coords = adata.obsm["spatial"][belt_indices]
-    if hasattr(adata.raw.X, "toarray"):
-        expr = adata[belt_indices, gene_name].X.toarray().flatten()
+    sub_X = adata[belt_indices, gene_name].X
+    if hasattr(sub_X, "toarray"):
+        expr = sub_X.toarray().flatten()
     else:
-        expr = adata[belt_indices, gene_name].X.flatten()
+        expr = np.asarray(sub_X).flatten()
     return coords, expr
 
 

@@ -186,9 +186,17 @@ def generate_ct_representation_matrix(adata, use_rep="leiden", n_scales=4):
     if "spatial" in adata.uns:
         adata_feature.uns["spatial"] = adata.uns["spatial"]
 
-    sc.pp.normalize_total(adata_feature)
+    # Guard zero-sum rows (possible when include_self=False and cells are isolated)
+    row_sums = np.asarray(adata_feature.X.sum(axis=1)).ravel()
+    if np.any(row_sums > 0):
+        sc.pp.normalize_total(adata_feature, exclude_highly_expressed=False)
     sc.pp.log1p(adata_feature)
-    sc.pp.pca(adata_feature)
+    n_comps = min(50, adata_feature.n_obs - 1, adata_feature.n_vars - 1)
+    if n_comps < 1:
+        raise ValueError(
+            f"Insufficient dimensions for PCA on multiscale representation: shape={adata_feature.shape}"
+        )
+    sc.pp.pca(adata_feature, n_comps=n_comps)
 
     adata.obsm["X_pca"] = adata_feature.obsm["X_pca"].copy()
 
