@@ -337,3 +337,101 @@ def plot_gene_interface_gradient(
     )
 
     return signed_distances, expr
+
+
+def compute_transition_breadth(
+    signed_distances,
+    expr,
+    low_q: float = 0.1,
+    high_q: float = 0.9,
+    frac: float = 0.25,
+):
+    """Quantify spatial transition breadth across a domain interface.
+
+    Fits a LOWESS curve of expression (or soft probability) against signed
+    distance from the interface midline and measures the spatial distance over
+    which the smoothed profile traverses from ``low_q`` to ``high_q`` of its
+    dynamic range.
+
+    Parameters
+    ----------
+    signed_distances : array-like
+        Signed distances from the interface midline.
+    expr : array-like
+        Corresponding expression or score values.
+    low_q, high_q : float
+        Lower and upper fractional transition thresholds in ``(0, 1)``.
+    frac : float
+        LOWESS smoothing window fraction.
+
+    Returns
+    -------
+    dict
+        Contains ``breadth``, ``x_low``, ``x_high``, ``y_min``, ``y_max``,
+        ``direction`` (``+1`` rising, ``-1`` falling), and smoothed ``grid_x`` / ``grid_y``.
+    """
+    from statsmodels.nonparametric.smoothers_lowess import lowess
+
+    x = np.asarray(signed_distances, dtype=np.float64).ravel()
+    y = np.asarray(expr, dtype=np.float64).ravel()
+    valid = np.isfinite(x) & np.isfinite(y)
+    x, y = x[valid], y[valid]
+    if x.size < 5:
+        return {
+            "breadth": float("nan"),
+            "x_low": float("nan"),
+            "x_high": float("nan"),
+            "y_min": float("nan"),
+            "y_max": float("nan"),
+            "direction": 0,
+            "grid_x": x,
+            "grid_y": y,
+        }
+
+    order = np.argsort(x)
+    x_s, y_s = x[order], y[order]
+    sm = lowess(y_s, x_s, frac=float(frac), return_sorted=True)
+    gx, gy = sm[:, 0], sm[:, 1]
+
+    y_min = float(np.min(gy))
+    y_max = float(np.max(gy))
+    span = y_max - y_min
+    if span <= 1e-12:
+        return {
+            "breadth": 0.0,
+            "x_low": float(gx[0]),
+            "x_high": float(gx[-1]),
+            "y_min": y_min,
+            "y_max": y_max,
+            "direction": 0,
+            "grid_x": gx,
+            "grid_y": gy,
+        }
+
+    # Determine dominant trend direction between negative and positive sides
+    neg_mean = float(np.mean(gy[gx <= 0])) if np.any(gx <= 0) else float(gy[0])
+    pos_mean = float(np.mean(gy[gx > 0])) if np.any(gx > 0) else float(gy[-1])
+    direction = 1 if pos_mean >= neg_mean else -1
+
+    y_norm = (gy - y_min) / span if direction == 1 else (y_max - gy) / span
+    idx_low = np.flatnonzero(y_norm >= low_q)
+    idx_high = np.flatnonzero(y_norm >= high_q)
+    if idx_low.size == 0 or idx_high.size == 0:
+        breadth = float("nan")
+        x_low = float("nan")
+        x_high = float("nan")
+    else:
+        x_low = float(gx[idx_low[0]])
+        x_high = float(gx[idx_high[0]])
+        breadth = float(abs(x_high - x_low))
+
+    return {
+        "breadth": breadth,
+        "x_low": x_low,
+        "x_high": x_high,
+        "y_min": y_min,
+        "y_max": y_max,
+        "direction": direction,
+        "grid_x": gx,
+        "grid_y": gy,
+    }

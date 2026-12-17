@@ -102,6 +102,8 @@ DEFAULTS_STAGE2 = dict(
     lp_n_neighbors=7,
     spatial_weight=0.3,
     lp_use_rep="X_pca",
+    lp_method="harmonic",
+    lp_edge_beta=2.0,
     # ---- ablation (internal / experimental) ----
     ablation=None,
 )
@@ -114,8 +116,9 @@ DEFAULTS_STAGE3 = dict(
     min_gain=1.0,
     max_dti_threshold=0.65,
     w_sim=1.0,
-    w_dti=0.5,
+    w_dti=0.3,
     w_boundary=0.5,
+    dti_mode="dH",
     target_n_domains=None,
     recompute_post=True,
     # ---- boundary strength ----
@@ -125,6 +128,8 @@ DEFAULTS_STAGE3 = dict(
     min_sim_quantile=0.5,
     coarse_resolution=1.0,
     coarse_n_target=None,
+    coarse_pca_weight=0.5,
+    coarse_boundary_gamma=1.0,
     random_state=0,
     similarity_norm="mass",
 )
@@ -161,7 +166,7 @@ PLATFORM_PRESETS: Dict[str, Dict[int, Dict[str, Any]]] = {
     "slide-seqv2": {
         1: dict(resolution_range=(0.1, 1.0, 0.1), n_neighbors=15, boundary_n_neighbors=7),
         2: dict(seed_quantile=0.15, seed_n_neighbors=6, min_seed_size=40, global_thr_k=0.45, con_th=0.7, con_min_size=50),
-        3: dict(min_sim_quantile=0.8, coarse_resolution=1.0),
+        3: dict(min_gain=2.5, min_sim_quantile=0.8, coarse_resolution=1.0),
         4: dict(lam=0.2, lam_excl=0.1),
     },
     "xenium": {
@@ -399,6 +404,8 @@ class StEDGE:
                 n_neighbors=p["lp_n_neighbors"],
                 spatial_weight=p["spatial_weight"],
                 use_rep=p["lp_use_rep"],
+                method=p["lp_method"],
+                edge_beta=p["lp_edge_beta"],
             )
 
         if self.verbose:
@@ -454,6 +461,7 @@ class StEDGE:
             w_sim=p["w_sim"],
             w_dti=p["w_dti"],
             w_boundary=p["w_boundary"],
+            dti_mode=p["dti_mode"],
             target_n_domains=p["target_n_domains"],
             recompute_post=p["recompute_post"],
             similarity_norm=p["similarity_norm"],
@@ -477,6 +485,8 @@ class StEDGE:
             resolution=p["coarse_resolution"],
             n_target=p["coarse_n_target"],
             random_state=p["random_state"],
+            pca_weight=p["coarse_pca_weight"],
+            boundary_gamma=p["coarse_boundary_gamma"],
         )
 
         if self.verbose:

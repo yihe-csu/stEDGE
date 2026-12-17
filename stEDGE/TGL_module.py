@@ -2,7 +2,7 @@
 TGL_module.py — Stage 4: Tree-guided multiscale gene attribution with exclusive lasso.
 
 Supports two optimization modes:
-- ``mode="enhanced"`` (default in v1.2+):
+- ``mode="enhanced"`` (default):
     - Class-balanced, sample-size-normalized squared loss with exact unpenalized
       intercept per node-split task (via implicit centering, sparse-safe).
     - Node-batched BLAS3 sparse/dense matrix operations (10–20× speedup).
@@ -10,8 +10,7 @@ Supports two optimization modes:
     - FISTA acceleration with O'Donoghue–Candès adaptive gradient restart.
     - Scale-invariant regularization across tree levels and dataset sizes.
 - ``mode="legacy"``:
-    - Reproduces v1.1.x unnormalized squared loss formulation (with bug fixes
-      applied for ``step_size``, HVG fallback, and single-branch inheritance).
+    - Unnormalized squared loss formulation.
 """
 
 from __future__ import annotations
@@ -218,7 +217,7 @@ def rank_multiscale_genes_tree(
         ``"enhanced"`` (default): task-normalized class-balanced centered loss
         (exact unpenalized intercept), exact closed-form exclusive prox, and
         FISTA with adaptive restart.
-        ``"legacy"``: v1.1.x unnormalized squared loss formulation.
+        ``"legacy"``: unnormalized squared loss formulation.
     class_balanced : bool
         Only used in ``mode="enhanced"``. Balances positive/negative class
         weights per node-split task so small child domains are not drowned out.
@@ -1163,8 +1162,7 @@ def compute_edge_discrimination(
 ):
     """Compute cross-validated logistic regression metrics for an edge.
 
-    Always returns the result dictionary (fixed v1.1.2 bug where ``out_dir=None``
-    returned ``None``).
+    Always returns the result dictionary.
     """
     df_edge = None
     edge_full_id = None

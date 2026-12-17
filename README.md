@@ -75,8 +75,6 @@ model = stEDGE.StEDGE.from_preset(
 )
 ```
 
-> **Note (v1.2.0):** `StEDGE(output_dir="./results")` remains 100% backward compatible. `v1.2.0` adds automatic O(KN) implicit consensus for large cell-resolved datasets (>25k spots), sparse bridge-aware unassigned domain discovery, mass-normalized domain similarity, and an enhanced Stage 4 tree-guided optimizer (`mode="enhanced"` default, `mode="legacy"` retained). See [`CHANGELOG.md`](./CHANGELOG.md) for details.
-
 
 ## Tutorials
 
@@ -106,7 +104,7 @@ The following table provides platform-level parameter presets used in the curren
 | ----------- | ------------------ | ------------------------------------------------------------ | ------------------------------------------------ |
 | Stereo-seq  | `(1.0, 3.0, 0.1)`  | `seed_quantile=0.45`, `seed_n_neighbors=6`, `min_seed_size=5` | `min_sim_quantile=0.95`, `coarse_resolution=1.0` |
 | 10x Visium  | `(0.1, 2.0, 0.1)`  | `seed_quantile=0.35`, `seed_n_neighbors=6`, `min_seed_size=0` | `min_sim_quantile=0.8`, `coarse_resolution=1.0`  |
-| Slide-seqV2 | `(0.1, 1.0, 0.1)`  | `seed_quantile=0.15`, `seed_n_neighbors=6`, `min_seed_size=40` | `min_sim_quantile=0.8`, `coarse_resolution=1.0`  |
+| Slide-seqV2 | `(0.1, 1.0, 0.1)`  | `seed_quantile=0.15`, `seed_n_neighbors=6`, `min_seed_size=40` | `min_gain=2.5`, `min_sim_quantile=0.8`, `coarse_resolution=1.0`  |
 | Xenium      | `(0.1, 1.0, 0.1)`  | `seed_quantile=0.05`, `seed_n_neighbors=15`, `min_seed_size=140` | `min_sim_quantile=0.8`, `coarse_resolution=1.0`  |
 
 For high-resolution or cell-resolved datasets, such as Slide-seqV2 and Xenium, we recommend `normalize_total` + `log1p` followed by multiscale neighborhood representation (`stEDGE.util_multi_scale.radius_representation`) before running the full `stEDGE` workflow.

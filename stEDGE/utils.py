@@ -27,7 +27,9 @@ import scanpy as sc
 from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import cg, spsolve
 from sklearn.decomposition import PCA, TruncatedSVD
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
 from sklearn.neighbors import NearestNeighbors
 from sklearn.semi_supervised import LabelPropagation, LabelSpreading
 
@@ -688,7 +690,7 @@ def detect_new_domains_from_unassigned(
 ):
     """Detect new domains from unassigned spots via thresholded consensus graph.
 
-    When ``split_sparse_components=True`` (default in v1.2.0), macroscopic
+    When ``split_sparse_components=True`` (default), macroscopic
     connected components (spanning at least ``min_bridge_fraction`` of the
     dataset) whose internal edge density falls below ``min_component_density``
     — indicating single-linkage chaining across transitional/boundary spots —
@@ -882,16 +884,38 @@ def label_spreading_with_pca(
 
 def label_propagation_with_pca(
     adata,
-    n_components=50,
-    n_neighbors=7,
-    spatial_weight=0.3,
+    n_components: int = 50,
+    n_neighbors: int = 7,
+    spatial_weight: float = 0.3,
     use_rep: Optional[str] = "X_pca",
+    method: str = "harmonic",
+    edge_beta: float = 2.0,
 ):
-    """PCA-based LabelPropagation with spatial constraint (sparse-safe).
+    """Spatially constrained, edge-damped label propagation for fine domains.
 
-    Reuses ``adata.obsm[use_rep]`` by default so multiscale neighborhood
-    representations and HVG PCA embeddings are preserved consistently with
-    Stage 1, and safely handles disconnected kNN components.
+    Parameters
+    ----------
+    adata : AnnData
+        Must contain ``obs["con_region"]`` and ``obsm["spatial"]``.
+    n_components : int
+        Maximum number of embedding dimensions to use (default 50).
+    n_neighbors : int
+        Number of kNN neighbors in the joint expression-spatial space (default 7).
+    spatial_weight : float
+        Relative weight on standardized spatial coordinates (default 0.3).
+    use_rep : str or None
+        Embedding key in ``adata.obsm`` (default ``"X_pca"``).
+    method : {"harmonic", "sklearn"}, default "harmonic"
+        - ``"harmonic"`` (default): exact sparse harmonic function on a
+          self-tuning Gaussian affinity graph with ``p_edge`` boundary damping
+          ``exp(-edge_beta * 0.5 * (p_i + p_j))``. Solves the SPD linear system
+          directly via ``spsolve`` (or Jacobi-preconditioned CG when ``|U| > 12000``),
+          eliminating ``sklearn.LabelPropagation`` convergence warnings and running
+          2×–15× faster on large Xenium/Slide-seqV2 datasets.
+        - ``"sklearn"``: legacy ``sklearn.semi_supervised.LabelPropagation(kernel="knn")``.
+    edge_beta : float, default 2.0
+        Boundary-damping strength for ``method="harmonic"`` (``0.0`` disables
+        edge damping).
     """
     orig_labels = adata.obs["con_region"].astype(int).to_numpy()
 
@@ -905,24 +929,107 @@ def label_propagation_with_pca(
     X_combined = _build_joint_lp_features(
         adata, n_components=n_components, spatial_weight=spatial_weight, use_rep=use_rep
     )
-    y = np.where(orig_labels == 0, -1, orig_labels)
     k_eff = min(int(n_neighbors), max(1, adata.n_obs - 1))
 
-    model = LabelPropagation(
-        kernel="knn",
-        n_neighbors=k_eff,
-        max_iter=1000,
-    )
-    model.fit(X_combined, y)
+    if method == "sklearn":
+        y = np.where(orig_labels == 0, -1, orig_labels)
+        model = LabelPropagation(
+            kernel="knn",
+            n_neighbors=k_eff,
+            max_iter=1000,
+        )
+        model.fit(X_combined, y)
+        new_labels = _fill_disconnected_labels(
+            X_combined, model.transduction_, model.label_distributions_, orig_labels
+        )
+        adata.obs["fine"] = pd.Categorical(new_labels.astype(int)).rename_categories(str)
+        print(">>> Completed domain propagation with LabelPropagation (spatially constrained).")
+        print("    - Propagated labels stored in adata.obs['fine'].")
+        return model
 
-    new_labels = _fill_disconnected_labels(
-        X_combined, model.transduction_, model.label_distributions_, orig_labels
-    )
+    if method != "harmonic":
+        raise ValueError(f"Unknown label propagation method={method!r}; expected 'harmonic' or 'sklearn'.")
+
+    n = adata.n_obs
+    nn = NearestNeighbors(n_neighbors=k_eff + 1).fit(X_combined)
+    dists, idx = nn.kneighbors(X_combined)
+    dists = dists[:, 1:]
+    idx = idx[:, 1:]
+
+    # Local self-tuning Gaussian scale sigma_i = median neighbor distance
+    sigma = np.median(dists, axis=1)
+    med_pos = float(np.median(sigma[sigma > 1e-12])) if np.any(sigma > 1e-12) else 1.0
+    sigma = np.where(sigma > 1e-12, sigma, med_pos)
+
+    src = np.repeat(np.arange(n, dtype=np.int64), k_eff)
+    dst = idx.ravel()
+    d_flat = dists.ravel()
+    w = np.exp(-(d_flat * d_flat) / (2.0 * sigma[src] * sigma[dst] + 1e-12))
+
+    if float(edge_beta) > 0.0 and "p_edge" in adata.obs:
+        pe = np.asarray(adata.obs["p_edge"].to_numpy(), dtype=np.float64)
+        w *= np.exp(-float(edge_beta) * 0.5 * (pe[src] + pe[dst]))
+
+    W = csr_matrix((w, (src, dst)), shape=(n, n), dtype=np.float64)
+    W = 0.5 * (W + W.T)
+
+    labeled_mask = orig_labels > 0
+    unlabeled_idx = np.flatnonzero(~labeled_mask)
+    labeled_idx = np.flatnonzero(labeled_mask)
+    classes = np.unique(orig_labels[labeled_idx])
+    c_to_col = {int(c): j for j, c in enumerate(classes)}
+    n_classes = len(classes)
+
+    Y_L = np.zeros((len(labeled_idx), n_classes), dtype=np.float64)
+    Y_L[np.arange(len(labeled_idx)), [c_to_col[int(c)] for c in orig_labels[labeled_idx]]] = 1.0
+
+    W_uu = W[unlabeled_idx][:, unlabeled_idx]
+    W_ul = W[unlabeled_idx][:, labeled_idx]
+    deg_u = np.asarray(W[unlabeled_idx].sum(axis=1)).ravel()
+
+    eps_diag = 1e-9
+    n_u = len(unlabeled_idx)
+    RHS = np.asarray(W_ul @ Y_L, dtype=np.float64)
+    if RHS.ndim == 1:
+        RHS = RHS[:, None]
+
+    if n_u <= 12000:
+        A_csc = sparse.diags(deg_u + eps_diag, format="csc") - W_uu.tocsc()
+        F_U = spsolve(A_csc, RHS)
+        if F_U.ndim == 1:
+            F_U = F_U[:, None]
+    else:
+        # Fast Jacobi-preconditioned Conjugate Gradient on the SPD harmonic system
+        A_csr = sparse.diags(deg_u + eps_diag, format="csr") - W_uu.tocsr()
+        M_inv = sparse.diags(1.0 / (deg_u + eps_diag), format="csr")
+        F_U = np.empty((n_u, n_classes), dtype=np.float64)
+        for c_idx in range(n_classes):
+            try:
+                sol, _ = cg(A_csr, RHS[:, c_idx], rtol=1e-5, maxiter=500, M=M_inv)
+            except TypeError:
+                sol, _ = cg(A_csr, RHS[:, c_idx], tol=1e-5, maxiter=500, M=M_inv)
+            F_U[:, c_idx] = sol
+
+    new_labels = orig_labels.copy()
+    row_sums = np.nansum(F_U, axis=1)
+    good = np.isfinite(row_sums) & (row_sums > 1e-6)
+    pred_u = np.zeros(n_u, dtype=np.int64)
+    if np.any(good):
+        pred_u[good] = classes[np.argmax(F_U[good], axis=1)]
+    if np.any(~good):
+        bad_idx = unlabeled_idx[~good]
+        nn1 = NearestNeighbors(n_neighbors=1).fit(X_combined[labeled_idx])
+        nearest = nn1.kneighbors(X_combined[bad_idx], return_distance=False).ravel()
+        pred_u[~good] = orig_labels[labeled_idx[nearest]]
+    new_labels[unlabeled_idx] = pred_u
 
     adata.obs["fine"] = pd.Categorical(new_labels.astype(int)).rename_categories(str)
-    print(">>> Completed domain propagation with LabelPropagation (spatially constrained).")
+    print(
+        f">>> Completed domain propagation with edge-damped harmonic LP "
+        f"(edge_beta={edge_beta:g})."
+    )
     print("    - Propagated labels stored in adata.obs['fine'].")
-    return model
+    return None
 
 
 # ============================================================================
@@ -1014,7 +1121,7 @@ def compute_domain_sim(
 
         - ``"mass"``: divides by ``sqrt(sum(P_a) * sum(P_b))`` so domain
           similarity is unbiased by domain area/size.
-        - ``"raw"``: ``(P.T @ P) / N`` (v1.1.2 behavior).
+        - ``"raw"``: ``(P.T @ P) / N``.
         - ``"cosine"``: divides by ``||P_a||_2 * ||P_b||_2``.
     """
     prob_key = f"{domain_key}_soft_prob"
@@ -1138,8 +1245,19 @@ def search_coarse_domains(
     n_target: int = None,
     random_state: int = 0,
     leiden_flavor: str = "leidenalg",
+    pca_weight: float = 0.5,
+    boundary_gamma: float = 1.0,
+    use_rep: str = "X_pca",
+    boundary_key: Optional[str] = None,
 ):
-    """Leiden clustering on the pruned domain similarity graph."""
+    """Leiden clustering on a multi-view, boundary-modulated domain graph.
+
+    Blends soft-consensus domain similarity with domain PCA-centroid cosine
+    similarity (when ``pca_weight > 0`` and ``use_rep in adata.obsm``) and
+    modulates cross-domain edge weights by ``exp(-boundary_gamma * B_ab)``
+    (when boundary strength is available). Setting ``pca_weight=0.0`` and
+    ``boundary_gamma=0.0`` recovers the single-view unmodulated graph.
+    """
     new_cluster_key = f"{domain_key}_coarse"
     similarity_key = f"{domain_key}_similarity"
     if similarity_key not in adata.uns:
@@ -1150,10 +1268,50 @@ def search_coarse_domains(
     sim_df.columns = sim_df.columns.astype(str)
     domains = sim_df.index.to_list()
     K = len(domains)
+    dom2i = {d: i for i, d in enumerate(domains)}
 
     sim = sim_df.to_numpy(dtype=float)
     np.fill_diagonal(sim, 0.0)
     sim = np.maximum(sim, 0.0)
+
+    # Optional multi-view blend with domain PCA-centroid cosine similarity
+    pw = float(pca_weight)
+    if pw > 0.0 and use_rep is not None and use_rep in adata.obsm and K > 1:
+        X_rep = np.asarray(adata.obsm[use_rep], dtype=np.float64)
+        if X_rep.ndim == 2 and X_rep.shape[0] == adata.n_obs and X_rep.shape[1] > 0:
+            labs = adata.obs[domain_key].astype(str).to_numpy()
+            centroids = np.zeros((K, X_rep.shape[1]), dtype=np.float64)
+            for i, d in enumerate(domains):
+                m = labs == d
+                if np.any(m):
+                    centroids[i] = X_rep[m].mean(axis=0)
+            norms = np.linalg.norm(centroids, axis=1, keepdims=True)
+            norms = np.where(norms > 1e-12, norms, 1.0)
+            c_unit = centroids / norms
+            s_pca = np.clip(c_unit @ c_unit.T, 0.0, 1.0)
+            np.fill_diagonal(s_pca, 0.0)
+            up_p = s_pca[np.triu_indices(K, k=1)]
+            if up_p.size > 0 and up_p.max() > 0:
+                s_pca = s_pca / float(up_p.max())
+            sim = (1.0 - pw) * sim + pw * s_pca
+
+    # Optional boundary-strength modulation exp(-gamma * B_ab)
+    bg = float(boundary_gamma)
+    b_key = boundary_key if boundary_key is not None else f"{domain_key}_boundary_strength"
+    if bg > 0.0 and b_key in adata.uns and K > 1:
+        bdf = adata.uns[b_key]
+        if isinstance(bdf, pd.DataFrame) and len(bdf) > 0:
+            B = np.zeros((K, K), dtype=float)
+            for _, row in bdf.iterrows():
+                a = str(row["domain_a"])
+                b = str(row["domain_b"])
+                if a in dom2i and b in dom2i:
+                    i, j = dom2i[a], dom2i[b]
+                    val = float(row["strength"])
+                    B[i, j] = B[j, i] = val
+            sim = sim * np.exp(-bg * B)
+
+    np.fill_diagonal(sim, 0.0)
 
     if min_sim_threshold is not None:
         thr = float(min_sim_threshold)
@@ -1272,25 +1430,48 @@ def merge_clusters_by_DTI(
     target_n_domains: int = None,
     min_gain: float = 1.0,
     w_sim: float = 1.0,
-    w_dti: float = 0.5,
+    w_dti: float = 0.3,
     w_boundary: float = 0.5,
     compute_entropy: bool = False,
     entropy_every: int = 1,
     recompute_post: bool = True,
     max_dti_threshold: float = 0.65,
     similarity_norm: str = "mass",
+    dti_mode: str = "dH",
 ):
-    """Greedy hierarchical domain merging guided by DTI, similarity, and boundary (Eq. 10).
+    """Greedy hierarchical domain merging guided by similarity, entropy/DTI, and boundary.
 
-    Key fixes vs. v1.1.2:
-    - Gate 2 (``max_dti_threshold``) filters infeasible candidate pairs inside the
-      pair-search loop instead of aborting all remaining valid merges.
-    - Boundary strength z-score (``b_mu, b_sig``) is standardized over spatially
-      adjacent pairs only; non-adjacent pairs receive ``z_b = 0.0`` (neutral)
-      instead of an artificial bonus.
-    - Merged boundary strength is weighted by interface edge count (``n_edges``)
-      when available.
+    Parameters
+    ----------
+    adata : AnnData
+        Must contain ``obs[domain_key]`` and ``uns[f"{domain_key}_similarity"]``.
+    domain_key : str
+        Source fine-domain column (default ``"fine"``).
+    new_domain_key : str
+        Output merged-domain column (default ``"domain"``).
+    target_n_domains : int or None
+        If set, merge until exactly this many domains remain.
+    min_gain : float, default 1.0
+        Minimum standardized merge gain required to continue merging (Gate 1).
+    w_sim, w_dti, w_boundary : float
+        Weights on standardized similarity, transition/entropy term, and boundary
+        strength (defaults ``1.0, 0.3, 0.5``).
+    max_dti_threshold : float or None, default 0.65
+        Maximum permitted post-merge DTI outside forced-target mode (Gate 2).
+    similarity_norm : {"mass", "raw", "cosine"}, default "mass"
+        Normalization used for post-merge ``compute_domain_sim``.
+    dti_mode : {"dH", "dDTI", "legacy"}, default "dH"
+        - ``"dH"`` (default): exact dynamic O(n1+n2) unnormalized Shannon
+          entropy reduction ``H_before - H_after`` on column-merged soft affinities,
+          with exact post-merge ``DTI_true(c1 ∪ c2)`` in Gate 2 and scale-invariant
+          similarity.
+        - ``"dDTI"``: exact dynamic normalized DTI reduction
+          ``DTI_before - DTI_after`` with exact post-merge ``DTI_true`` in Gate 2.
+        - ``"legacy"``: static ``1 - max(d1, d2)`` and size-weighted DTI.
     """
+    if dti_mode not in ("dH", "dDTI", "legacy"):
+        raise ValueError(f"Unknown dti_mode={dti_mode!r}; expected 'dH', 'dDTI', or 'legacy'.")
+
     adata.obs[domain_key] = adata.obs[domain_key].astype(str)
 
     # ---------- 0. base domains ----------
@@ -1308,6 +1489,15 @@ def merge_clusters_by_DTI(
 
     counts = adata.obs[domain_key].value_counts()
     base_size = np.array([float(counts.get(d, 0.0)) for d in base_domains], dtype=float)
+
+    # Check whether dynamic soft-affinity tracking is available
+    aff_key = f"{domain_key}_soft_affinity"
+    soft_dom_key = f"{domain_key}_soft_domains"
+    use_dynamic = (
+        dti_mode in ("dH", "dDTI")
+        and aff_key in adata.obsm
+        and soft_dom_key in adata.uns
+    )
 
     domain_dti_key = f"{domain_key}_DTI"
     if domain_dti_key in adata.obs.columns:
@@ -1372,6 +1562,52 @@ def merge_clusters_by_DTI(
     base_labels = adata.obs[domain_key].astype(str).to_numpy()
     domain_to_cluster = {idx2dom[i]: i for i in range(D)}
 
+    # Dynamic soft-affinity state for O(n1+n2) exact post-merge entropy/DTI
+    if use_dynamic:
+        S_orig_full = np.asarray(adata.obsm[aff_key], dtype=np.float64)
+        soft_doms = [str(x) for x in adata.uns[soft_dom_key]]
+        sd_to_col = {d: j for j, d in enumerate(soft_doms)}
+        if all(d in sd_to_col for d in base_domains):
+            S_cols = {i: S_orig_full[:, sd_to_col[base_domains[i]]].copy() for i in range(D)}
+            spots_map = {i: np.flatnonzero(base_labels == base_domains[i]) for i in range(D)}
+            N_obs = S_orig_full.shape[0]
+        else:
+            use_dynamic = False
+
+    def _compute_dyn_state(act):
+        K_act = len(act)
+        S_mat = np.column_stack([S_cols[c] for c in act])
+        R = S_mat.sum(axis=1)
+        R_safe = np.where(R > 1e-12, R, 1.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            SlogS = np.where(S_mat > 1e-15, S_mat * np.log(np.maximum(S_mat, 1e-15)), 0.0)
+        E = SlogS.sum(axis=1)
+        H = np.where(R > 1e-12, np.log(R_safe) - E / R_safe, 0.0)
+        TS = np.clip(H / np.log(K_act), 0.0, 1.0) if K_act > 1 else np.zeros(N_obs)
+        TS = np.where(R > 1e-12, TS, 1.0 if K_act > 1 else 0.0)
+        H_cur = {c: float(H[spots_map[c]].mean()) if spots_map[c].size > 0 else 0.0 for c in act}
+        dti_cur = {c: float(TS[spots_map[c]].mean()) if spots_map[c].size > 0 else 0.0 for c in act}
+        return S_mat, R, E, SlogS, H_cur, dti_cur
+
+    def _exact_post_stats(c1, c2, pos1, pos2, K_act, S_mat, R, E, SlogS):
+        if K_act <= 2:
+            return 0.0, 0.0
+        idx_u = np.concatenate([spots_map[c1], spots_map[c2]])
+        if idx_u.size == 0:
+            return 0.0, 0.0
+        n1, n2 = cluster_size_sum[c1], cluster_size_sum[c2]
+        s1 = S_mat[idx_u, pos1]
+        s2 = S_mat[idx_u, pos2]
+        s_new = (n1 * s1 + n2 * s2) / (n1 + n2)
+        R_new = R[idx_u] - s1 - s2 + s_new
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sn_log = np.where(s_new > 1e-15, s_new * np.log(np.maximum(s_new, 1e-15)), 0.0)
+        E_new = E[idx_u] - SlogS[idx_u, pos1] - SlogS[idx_u, pos2] + sn_log
+        R_safe = np.where(R_new > 1e-12, R_new, 1.0)
+        H_new = np.where(R_new > 1e-12, np.log(R_safe) - E_new / R_safe, 0.0)
+        TS_new = np.where(R_new > 1e-12, np.clip(H_new / np.log(K_act - 1), 0.0, 1.0), 1.0)
+        return float(H_new.mean()), float(TS_new.mean())
+
     gain_log = []
     merge_id = D
 
@@ -1385,21 +1621,36 @@ def merge_clusters_by_DTI(
             normalized=True,
         )
 
-    # ---------- 3. Fixed (mean, std) normalizers (Eq. 10) ----------
-    def _raw_terms(c1, c2):
+    # ---------- 3. Fixed (mean, std) normalizers ----------
+    if use_dynamic:
+        S_mat, R_vec, E_vec, SlogS, H_cur, dti_cur = _compute_dyn_state(active)
+
+    def _raw_terms(c1, c2, pos1=None, pos2=None, K_act=None):
         den = sim_den[c1, c2]
         sv = sim_num[c1, c2] / den if den > 0 else 0.0
+        cnt = b_cnt[c1, c2]
+        bv = (b_sum[c1, c2] / cnt) if cnt > 0 else 0.0
+        if use_dynamic:
+            h_post, d_post = _exact_post_stats(
+                c1, c2, pos1, pos2, K_act, S_mat, R_vec, E_vec, SlogS
+            )
+            n1, n2 = cluster_size_sum[c1], cluster_size_sum[c2]
+            if dti_mode == "dH":
+                h_bef = (H_cur[c1] * n1 + H_cur[c2] * n2) / (n1 + n2)
+                dt = h_bef - h_post
+            else:
+                d_bef = (dti_cur[c1] * n1 + dti_cur[c2] * n2) / (n1 + n2)
+                dt = d_bef - d_post
+            return sv, dt, bv, d_post
         d1 = cluster_dti.get(c1, np.nan)
         d2 = cluster_dti.get(c2, np.nan)
         dt = 0.0 if (np.isnan(d1) or np.isnan(d2)) else (1.0 - max(d1, d2))
-        cnt = b_cnt[c1, c2]
-        bv = (b_sum[c1, c2] / cnt) if cnt > 0 else 0.0
-        return sv, dt, bv
+        return sv, dt, bv, np.nan
 
     base_sv, base_dt, base_bv = [], [], []
     for ii in range(D):
         for jj in range(ii + 1, D):
-            sv, dt, bv = _raw_terms(ii, jj)
+            sv, dt, bv, _ = _raw_terms(ii, jj, ii, jj, D)
             base_sv.append(sv)
             base_dt.append(dt)
             base_bv.append(bv)
@@ -1428,12 +1679,13 @@ def merge_clusters_by_DTI(
 
         best_gain = -np.inf
         best_pair = None
+        best_d_post = np.nan
 
         for ii in range(n_clusters):
             c1 = active[ii]
             for jj in range(ii + 1, n_clusters):
                 c2 = active[jj]
-                sv, dt, bv = _raw_terms(c1, c2)
+                sv, dt, bv, d_post = _raw_terms(c1, c2, ii, jj, n_clusters)
                 z_sim = (sv - sim_mu) / sim_sig
                 z_dti = (dt - dti_mu) / dti_sig
                 z_b = (bv - b_mu) / b_sig
@@ -1442,6 +1694,7 @@ def merge_clusters_by_DTI(
                 if gain > best_gain:
                     best_gain = gain
                     best_pair = (c1, c2)
+                    best_d_post = d_post
 
         if best_pair is None:
             break
@@ -1454,16 +1707,20 @@ def merge_clusters_by_DTI(
 
         # Gate 2: stop if the best-gain merge would violate stability (max_dti_threshold)
         if not is_force_target_mode and max_dti_threshold is not None:
-            s1 = cluster_size_sum[c1]
-            s2 = cluster_size_sum[c2]
-            w1 = dti_weight_sum.get(c1, np.nan)
-            w2 = dti_weight_sum.get(c2, np.nan)
-            if not (np.isnan(w1) and np.isnan(w2)):
-                v1 = 0.0 if np.isnan(w1) else w1
-                v2 = 0.0 if np.isnan(w2) else w2
-                merged_dti_preview = (v1 + v2) / (s1 + s2) if (s1 + s2) > 0 else 0.0
-                if merged_dti_preview > max_dti_threshold:
+            if use_dynamic and np.isfinite(best_d_post):
+                if best_d_post > max_dti_threshold:
                     break
+            else:
+                s1 = cluster_size_sum[c1]
+                s2 = cluster_size_sum[c2]
+                w1 = dti_weight_sum.get(c1, np.nan)
+                w2 = dti_weight_sum.get(c2, np.nan)
+                if not (np.isnan(w1) and np.isnan(w2)):
+                    v1 = 0.0 if np.isnan(w1) else w1
+                    v2 = 0.0 if np.isnan(w2) else w2
+                    merged_dti_preview = (v1 + v2) / (s1 + s2) if (s1 + s2) > 0 else 0.0
+                    if merged_dti_preview > max_dti_threshold:
+                        break
 
         # ---- Execute merge ----
         new_c = merge_id
@@ -1501,6 +1758,13 @@ def merge_clusters_by_DTI(
         size1 = cluster_size_sum[c1]
         size2 = cluster_size_sum[c2]
         cluster_size_sum[new_c] = size1 + size2
+
+        if use_dynamic:
+            spots_map[new_c] = np.concatenate([spots_map[c1], spots_map[c2]])
+            S_cols[new_c] = (size1 * S_cols[c1] + size2 * S_cols[c2]) / (size1 + size2)
+            for old in (c1, c2):
+                spots_map.pop(old, None)
+                S_cols.pop(old, None)
 
         d1 = dti_weight_sum.get(c1, np.nan)
         d2 = dti_weight_sum.get(c2, np.nan)
@@ -1552,6 +1816,9 @@ def merge_clusters_by_DTI(
             cluster_dti.pop(old, None)
             dti_weight_sum.pop(old, None)
 
+        if use_dynamic:
+            S_mat, R_vec, E_vec, SlogS, H_cur, dti_cur = _compute_dyn_state(active)
+
     # ---------- 5. rename and write back ----------
     final_clusters_sorted = sorted(
         active,
@@ -1580,6 +1847,83 @@ def merge_clusters_by_DTI(
         compute_domain_sim(adata, domain_key=new_domain_key, norm=similarity_norm)
 
     return meta_map
+
+
+def evaluate_boundary(
+    adata,
+    gt_key: str,
+    pred_key: str = "p_edge",
+    k: int = 6,
+    level: str = "node",
+    tau_quantile: float = 0.95,
+) -> dict:
+    """Evaluate predicted boundary probabilities against ground-truth labels.
+
+    Parameters
+    ----------
+    adata : AnnData
+        Must contain ``obsm["spatial"]``, ``obs[gt_key]``, and ``obs[pred_key]``.
+    gt_key : str
+        Reference domain/region annotation column in ``adata.obs``.
+    pred_key : str, default "p_edge"
+        Continuous boundary probability column in ``adata.obs``.
+    k : int, default 6
+        Number of spatial neighbors used to define ground-truth boundaries.
+    level : {"node", "edge"}, default "node"
+        - ``"node"``: a spot is a boundary node if any of its ``k`` spatial
+          neighbors has a different reference label.
+        - ``"edge"``: each undirected spatial neighbor edge ``(i, j)`` is a
+          boundary edge if ``gt[i] != gt[j]``; edge score is ``0.5*(p_i + p_j)``.
+    tau_quantile : float, default 0.95
+        Quantile threshold used for ``F1@q``, ``P@q``, and ``R@q``.
+
+    Returns
+    -------
+    dict
+        ``AUPRC``, ``AUROC``, ``F1``, ``precision``, ``recall``, ``tau``,
+        ``pos_rate``, and ``n``.
+    """
+    coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+    gt_series = adata.obs[gt_key].astype(str)
+    scores_all = np.asarray(adata.obs[pred_key], dtype=np.float64)
+    valid = (gt_series.to_numpy() != "nan") & np.isfinite(scores_all)
+
+    coords = coords[valid]
+    gt_codes = pd.Categorical(gt_series.to_numpy()[valid]).codes
+    scores = scores_all[valid]
+
+    n_pts = coords.shape[0]
+    k_eff = min(int(k), max(1, n_pts - 1))
+    nn = NearestNeighbors(n_neighbors=k_eff + 1).fit(coords)
+    nbrs = nn.kneighbors(coords, return_distance=False)[:, 1:]
+
+    if level == "node":
+        y_true = (gt_codes[nbrs] != gt_codes[:, None]).any(axis=1).astype(np.int8)
+        y_score = scores
+    elif level == "edge":
+        src = np.repeat(np.arange(n_pts, dtype=np.int64), k_eff)
+        dst = nbrs.ravel()
+        u = np.minimum(src, dst)
+        v = np.maximum(src, dst)
+        pairs = np.unique(np.column_stack((u, v)), axis=0)
+        y_true = (gt_codes[pairs[:, 0]] != gt_codes[pairs[:, 1]]).astype(np.int8)
+        y_score = 0.5 * (scores[pairs[:, 0]] + scores[pairs[:, 1]])
+    else:
+        raise ValueError(f"level must be 'node' or 'edge', got {level!r}.")
+
+    tau = float(np.quantile(y_score, tau_quantile))
+    y_hat = (y_score >= tau).astype(np.int8)
+    has_both = len(np.unique(y_true)) == 2
+    return {
+        "AUPRC": float(average_precision_score(y_true, y_score)) if has_both else float("nan"),
+        "AUROC": float(roc_auc_score(y_true, y_score)) if has_both else float("nan"),
+        "F1": float(f1_score(y_true, y_hat, zero_division=0)),
+        "precision": float(precision_score(y_true, y_hat, zero_division=0)),
+        "recall": float(recall_score(y_true, y_hat, zero_division=0)),
+        "tau": tau,
+        "pos_rate": float(y_true.mean()),
+        "n": int(len(y_true)),
+    }
 
 
 def _expand_square(A, new_n):

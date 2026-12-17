@@ -1,4 +1,4 @@
-"""Comprehensive unit and integration tests for stEDGE v1.2.0."""
+"""Comprehensive unit and integration tests for stEDGE."""
 
 from __future__ import annotations
 
@@ -192,6 +192,9 @@ def test_stedge_instance_isolation_presets_and_merge_warnings(tmp_path):
     assert p_vis.defaults_stage2["min_seed_size"] == 0
     assert p_vis.defaults_stage3["min_sim_quantile"] == 0.8
 
+    p_ss2 = stEDGE.StEDGE.from_preset("slide-seqv2", output_dir=str(tmp_path / "ss2"), verbose=False)
+    assert p_ss2.defaults_stage3["min_gain"] == 2.5
+
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         m1._merge(m1.defaults_stage1, {"nonexistent_param": 123}, stage_name="test")
@@ -327,3 +330,143 @@ def test_regression_fixes_misc():
         adata, max_genes=25, step_size=1e-3, max_iter=10, verbose=False, out_dir=None
     )
     assert gt["W"].shape[1] == 25
+
+
+def test_harmonic_lp_and_disconnected_fallback():
+    """Edge-damped harmonic LP assigns all spots cleanly (incl. disconnected islands) and supports sklearn fallback."""
+    adata = _make_synthetic_adata(n_per_block=30, n_genes=60, sparse_x=True, seed=11)
+    # Create labeled cores (domains 1..4) and leave half of spots unlabeled (0)
+    gt_codes = adata.obs["ground_truth"].cat.codes.to_numpy() + 1
+    con = np.zeros_like(gt_codes)
+    for d in (1, 2, 3, 4):
+        idx = np.flatnonzero(gt_codes == d)
+        con[idx[:12]] = d
+    # Add a disconnected outlier spot far away
+    adata.obsm["spatial"][-1] = np.array([1000.0, 1000.0])
+    con[-1] = 0
+    adata.obs["con_region"] = pd.Categorical(con)
+    adata.obs["p_edge"] = np.where(con == 0, 0.7, 0.05).astype(np.float32)
+
+    ad_harm = adata.copy()
+    utils.label_propagation_with_pca(ad_harm, n_neighbors=6, method="harmonic", edge_beta=2.0)
+    fine_h = ad_harm.obs["fine"].astype(int).to_numpy()
+    assert np.all(fine_h > 0)
+    # Labeled cores must be preserved exactly
+    assert np.array_equal(fine_h[con > 0], con[con > 0])
+    # Accuracy on unlabeled spots should be high (>0.85)
+    unlab = con == 0
+    assert (fine_h[unlab] == gt_codes[unlab]).mean() > 0.85
+
+    ad_sk = adata.copy()
+    utils.label_propagation_with_pca(ad_sk, n_neighbors=6, method="sklearn")
+    fine_s = ad_sk.obs["fine"].astype(int).to_numpy()
+    assert np.all(fine_s > 0)
+    assert np.array_equal(fine_s[con > 0], con[con > 0])
+
+
+def test_dynamic_dti_merge_modes_and_multiview_coarse():
+    """Verify dti_mode=('dH','dDTI','legacy') and multi-view boundary-modulated coarse domains."""
+    adata = _make_synthetic_adata(n_per_block=40, n_genes=60, sparse_x=True, seed=13)
+    preprocess.consensus_clustering(
+        adata,
+        resolution_range=(0.3, 1.5, 0.3),
+        n_neighbors=10,
+        leiden_flavor="leidenalg",
+        clustering_backend="threading",
+        consensus_backend="threading",
+        random_state=0,
+    )
+    utils.compute_boundary_probability(adata, n_neighbors=6)
+    utils.find_seed_regions(adata, seed_quantile=0.25, n_neighbors=6, min_seed_size=3)
+    utils.compute_gradient(adata, k=10)
+    utils.region_growing_segmentation(adata, global_thr_k=0.35)
+    utils.propagate_domains_from_regions(
+        adata, con_th=0.6, detect_unassigned=True, con_th_inner=0.6, min_size=5
+    )
+    utils.label_propagation_with_pca(adata, n_components=20, n_neighbors=7, method="harmonic")
+    utils.compute_transition_scores_entropy(adata, domain_key="fine")
+    utils.compute_domain_sim(adata, domain_key="fine")
+    utils.compute_domain_adjacency(adata, domain_key="fine", n_neighbors=6)
+
+    for mode in ("dH", "dDTI", "legacy"):
+        ad_m = adata.copy()
+        meta = utils.merge_clusters_by_DTI(
+            ad_m,
+            domain_key="fine",
+            new_domain_key="domain",
+            target_n_domains=min(4, int(ad_m.obs["fine"].nunique())),
+            dti_mode=mode,
+            w_dti=0.3,
+        )
+        assert len(meta) >= 1
+        assert "domain_gain_log" in ad_m.uns
+        if mode == "dH":
+            # Verify multi-view coarse search + graceful fallback without X_pca / boundary
+            utils.compute_domain_adjacency(ad_m, domain_key="domain", n_neighbors=6)
+            utils.search_coarse_domains(
+                ad_m, domain_key="domain", pca_weight=0.5, boundary_gamma=1.0
+            )
+            assert "domain_coarse" in ad_m.obs
+            ad_no_pca = ad_m.copy()
+            del ad_no_pca.obsm["X_pca"]
+            ad_no_pca.uns.pop("domain_boundary_strength", None)
+            utils.search_coarse_domains(
+                ad_no_pca, domain_key="domain", pca_weight=0.5, boundary_gamma=1.0
+            )
+            assert "domain_coarse" in ad_no_pca.obs
+
+
+def test_multiscale_group_norm_auto_and_no_squidpy():
+    """radius_representation works without squidpy and auto-selects group_norm by inner shell density."""
+    adata_dense = _make_synthetic_adata(n_per_block=30, n_genes=60, sparse_x=True, seed=17)
+    # Dense grid (step=1.0, radius=2.0 -> median > 3 cells in scale0 -> auto group_norm=True)
+    util_multi_scale.radius_representation(
+        adata_dense, use_rep="ground_truth", n_scales=3, nn_para=2.0, group_norm="auto"
+    )
+    assert adata_dense.uns["stedge_multiscale_group_norm"] is True
+    assert "X_pca" in adata_dense.obsm
+    # Row sums of non-empty ring scale0 should be ~1.0 when group_norm=True
+    s0_sums = np.asarray(adata_dense.obsm["scale0"].sum(axis=1)).ravel()
+    np.testing.assert_allclose(s0_sums[s0_sums > 0], 1.0, atol=1e-5)
+
+    # Sparse coordinates (step=100.0, radius=2.0 -> scale0 is self-only median=1 < 3 -> auto group_norm=False)
+    adata_sparse = _make_synthetic_adata(n_per_block=30, n_genes=60, sparse_x=True, seed=17)
+    adata_sparse.obsm["spatial"] = adata_sparse.obsm["spatial"] * 100.0
+    util_multi_scale.radius_representation(
+        adata_sparse, use_rep="ground_truth", n_scales=3, nn_para=2.0, group_norm="auto"
+    )
+    assert adata_sparse.uns["stedge_multiscale_group_norm"] is False
+    assert "X_pca" in adata_sparse.obsm
+
+
+def test_evaluate_boundary_and_transition_breadth():
+    """Verify quantitative boundary evaluation (node & edge) and transition breadth estimation."""
+    adata = _make_synthetic_adata(n_per_block=36, n_genes=60, sparse_x=True, seed=19)
+    # Assign high p_edge on ground-truth boundary spots
+    coords = adata.obsm["spatial"]
+    from sklearn.neighbors import NearestNeighbors
+    nn = NearestNeighbors(n_neighbors=7).fit(coords)
+    nbrs = nn.kneighbors(coords, return_distance=False)[:, 1:]
+    codes = adata.obs["ground_truth"].cat.codes.to_numpy()
+    is_bnd = (codes[nbrs] != codes[:, None]).any(axis=1)
+    rng = np.random.default_rng(0)
+    adata.obs["p_edge"] = np.where(is_bnd, 0.85, 0.10) + rng.normal(0, 0.02, size=adata.n_obs)
+
+    res_node = utils.evaluate_boundary(adata, gt_key="ground_truth", level="node", k=6)
+    res_edge = utils.evaluate_boundary(adata, gt_key="ground_truth", level="edge", k=6)
+    assert res_node["AUROC"] > 0.99 and res_node["AUPRC"] > 0.99
+    assert res_edge["AUROC"] > 0.95 and res_edge["AUPRC"] > 0.80
+
+    # Sigmoid transition along signed distance [-50, 50]: sharp vs broad
+    x = np.linspace(-50.0, 50.0, 200)
+    y_sharp = 1.0 / (1.0 + np.exp(-x / 3.0))
+    y_broad = 1.0 / (1.0 + np.exp(-x / 15.0))
+    b_sharp = plot_boundary.compute_transition_breadth(x, y_sharp, low_q=0.1, high_q=0.9, frac=0.15)
+    b_broad = plot_boundary.compute_transition_breadth(x, y_broad, low_q=0.1, high_q=0.9, frac=0.15)
+    assert b_sharp["direction"] == 1 and b_broad["direction"] == 1
+    assert b_sharp["breadth"] < b_broad["breadth"]
+
+    # Falling profile
+    b_fall = plot_boundary.compute_transition_breadth(x, 1.0 - y_sharp, low_q=0.1, high_q=0.9, frac=0.15)
+    assert b_fall["direction"] == -1
+    assert abs(b_fall["breadth"] - b_sharp["breadth"]) < 5.0
