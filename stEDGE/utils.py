@@ -1934,3 +1934,489 @@ def _expand_square(A, new_n):
     B = np.zeros((new_n, new_n), dtype=A.dtype)
     B[:old_n, :old_n] = A
     return B
+
+
+# ============================================================================
+# Downstream Spatial Architecture Analysis:
+# 1. Ordered Spatial Transition Series Discovery
+# 2. Compact Low-DTI Focus Extraction & Core-Ring Spatial Topology
+# ============================================================================
+
+
+def find_transition_series(
+    adata,
+    domain_key: str = "domain",
+    start_domain=None,
+    end_domain=None,
+    min_edges: int = 5,
+    min_length: int = 3,
+    max_length: int = 7,
+    pca_weight: float = 0.5,
+    boundary_gamma: float = 1.0,
+    max_branch: int = 4,
+    top_k: int = 5,
+    n_neighbors: int = 6,
+    use_rep: str = "X_pca",
+):
+    """Automatically discover ordered spatial transition series across domains.
+
+    Builds a spatially adjacent domain graph weighted by transition continuity
+    (consensus + PCA similarity modulated by boundary permeability
+    ``exp(-boundary_gamma * B_ab)``) and identifies simple spatial paths
+    ``(d_0 -> d_1 -> ... -> d_m)`` that jointly maximize:
+
+    1. Local step-to-step transcriptional continuity,
+    2. Global transcriptional monotonicity along the path (Spearman correlation
+       between path step distance ``|j - i|`` and inter-domain expression distance),
+    3. Spatial layering / non-shortcutting (non-consecutive domains on the path
+       do not strongly bypass intermediate domains).
+
+    Stores the discovered series in ``adata.uns[f"{domain_key}_transition_series"]``.
+    """
+    from scipy.stats import spearmanr
+
+    b_key = f"{domain_key}_boundary_strength"
+    if b_key not in adata.uns:
+        compute_domain_adjacency(adata, domain_key=domain_key, n_neighbors=n_neighbors)
+    bdf = adata.uns[b_key]
+
+    labels = adata.obs[domain_key].astype(str).to_numpy()
+    domains = sorted(set(labels.tolist()))
+    K = len(domains)
+    if K < 2:
+        adata.uns[f"{domain_key}_transition_series"] = []
+        return []
+    dom2i = {d: i for i, d in enumerate(domains)}
+
+    # Consensus similarity matrix
+    sim_key = f"{domain_key}_similarity"
+    if sim_key in adata.uns:
+        sim_df = adata.uns[sim_key].copy()
+        sim_df.index = sim_df.index.astype(str)
+        sim_df.columns = sim_df.columns.astype(str)
+        S_cons = np.zeros((K, K), dtype=np.float64)
+        for i, da in enumerate(domains):
+            if da in sim_df.index:
+                for j, db in enumerate(domains):
+                    if db in sim_df.columns:
+                        S_cons[i, j] = float(sim_df.loc[da, db])
+    else:
+        S_cons = np.ones((K, K), dtype=np.float64)
+    np.fill_diagonal(S_cons, 0.0)
+
+    # PCA centroid cosine similarity & distance
+    if use_rep in adata.obsm:
+        X_rep = np.asarray(adata.obsm[use_rep], dtype=np.float64)
+        centroids = np.zeros((K, X_rep.shape[1]), dtype=np.float64)
+        for i, d in enumerate(domains):
+            m = labels == d
+            if np.any(m):
+                centroids[i] = X_rep[m].mean(axis=0)
+        centroids = centroids - centroids.mean(axis=0, keepdims=True)
+        norms = np.linalg.norm(centroids, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-12, norms, 1.0)
+        c_unit = centroids / norms
+        cos_mat = np.clip(c_unit @ c_unit.T, -1.0, 1.0)
+        S_pca = np.clip(cos_mat, 0.0, 1.0)
+        np.fill_diagonal(S_pca, 0.0)
+        up = S_pca[np.triu_indices(K, k=1)]
+        if up.size > 0 and up.max() > 0:
+            S_pca = S_pca / float(up.max())
+        D_expr = np.linalg.norm(centroids[:, None, :] - centroids[None, :, :], axis=2)
+    else:
+        S_pca = S_cons.copy()
+        D_expr = np.clip(1.0 - S_cons, 0.0, 1.0)
+    np.fill_diagonal(D_expr, 0.0)
+
+    # Spatial adjacency contact counts & boundary strength
+    E_cnt = np.zeros((K, K), dtype=np.int64)
+    B_str = np.full((K, K), 0.5, dtype=np.float64)
+    if isinstance(bdf, pd.DataFrame) and len(bdf) > 0:
+        for _, row in bdf.iterrows():
+            a, b = str(row["domain_a"]), str(row["domain_b"])
+            if a in dom2i and b in dom2i:
+                i, j = dom2i[a], dom2i[b]
+                cnt = int(row.get("n_edges", 1))
+                val = float(row.get("strength", 0.5))
+                E_cnt[i, j] = E_cnt[j, i] = cnt
+                B_str[i, j] = B_str[j, i] = val
+
+    pw = float(pca_weight)
+    S_blend = (1.0 - pw) * S_cons + pw * S_pca
+    W = np.where(E_cnt >= int(min_edges), S_blend * np.exp(-float(boundary_gamma) * B_str), 0.0)
+    np.fill_diagonal(W, 0.0)
+
+    # DTI per domain
+    dti_key = f"{domain_key}_DTI"
+    dti_vec = np.full(K, np.nan, dtype=np.float64)
+    if dti_key in adata.obs:
+        dti_obs = np.asarray(adata.obs[dti_key], dtype=np.float64)
+        for i, d in enumerate(domains):
+            m = labels == d
+            if np.any(m):
+                dti_vec[i] = float(np.nanmean(dti_obs[m]))
+
+    # Pruned adjacency list (top max_branch neighbors per domain by transition weight)
+    adj_list = {}
+    for i in range(K):
+        nbrs = [j for j in range(K) if W[i, j] > 0.0]
+        nbrs.sort(key=lambda j: W[i, j], reverse=True)
+        adj_list[i] = nbrs[: int(max_branch)]
+
+    start_i = dom2i.get(str(start_domain)) if start_domain is not None else None
+    end_i = dom2i.get(str(end_domain)) if end_domain is not None else None
+    if start_domain is not None and start_i is None:
+        raise ValueError(f"start_domain={start_domain!r} not found in adata.obs[{domain_key!r}].")
+    if end_domain is not None and end_i is None:
+        raise ValueError(f"end_domain={end_domain!r} not found in adata.obs[{domain_key!r}].")
+
+    min_len = max(2, int(min_length))
+    max_len = max(min_len, min(int(max_length), K))
+
+    candidates = []
+    start_nodes = [start_i] if start_i is not None else list(range(K))
+
+    def _dfs(path, visited):
+        L = len(path)
+        if L >= min_len and (end_i is None or path[-1] == end_i):
+            candidates.append(tuple(path))
+        if L >= max_len or (end_i is not None and path[-1] == end_i):
+            return
+        u = path[-1]
+        for v in adj_list[u]:
+            if v not in visited:
+                visited.add(v)
+                path.append(v)
+                _dfs(path, visited)
+                path.pop()
+                visited.remove(v)
+
+    for s in start_nodes:
+        _dfs([s], {s})
+
+    scored = []
+    seen_canonical = set()
+    for p in candidates:
+        canon = p if (start_i is not None or end_i is not None or p[0] < p[-1]) else p[::-1]
+        if canon in seen_canonical:
+            continue
+        seen_canonical.add(canon)
+        L = len(p)
+        step_w = [W[p[t], p[t + 1]] for t in range(L - 1)]
+        step_b = [B_str[p[t], p[t + 1]] for t in range(L - 1)]
+        step_e = [int(E_cnt[p[t], p[t + 1]]) for t in range(L - 1)]
+        mean_aff = float(np.mean(step_w))
+
+        # Global transcriptional monotonicity: step distance vs expression distance
+        step_dists = []
+        expr_dists = []
+        shortcut_edges = 0
+        non_adj_pairs = 0
+        mean_step_e = max(1.0, float(np.mean(step_e)))
+        for i in range(L):
+            for j in range(i + 1, L):
+                step_dists.append(j - i)
+                expr_dists.append(D_expr[p[i], p[j]])
+                if j - i >= 2:
+                    non_adj_pairs += 1
+                    if E_cnt[p[i], p[j]] >= 0.5 * mean_step_e:
+                        shortcut_edges += 1
+
+        if len(step_dists) >= 3 and np.std(expr_dists) > 1e-12:
+            rho, _ = spearmanr(step_dists, expr_dists)
+            mono = float(rho) if np.isfinite(rho) else 0.0
+        else:
+            mono = 1.0 if D_expr[p[0], p[-1]] >= max(D_expr[p[0], p[1]], 1e-12) else 0.0
+
+        non_shortcut = 1.0 - (shortcut_edges / max(1, non_adj_pairs))
+        # Direct end-to-end boundary shouldn't dominate the series (avoid closed rings posing as linear axes)
+        if L >= 4 and E_cnt[p[0], p[-1]] >= 0.5 * mean_step_e:
+            non_shortcut *= 0.6
+
+        score = mean_aff * max(0.0, mono) * (0.25 + 0.75 * non_shortcut) * np.sqrt(L - 1)
+        path_dti = [float(dti_vec[idx]) for idx in p]
+        scored.append({
+            "path": [domains[idx] for idx in p],
+            "score": float(score),
+            "length": int(L),
+            "mean_affinity": mean_aff,
+            "mono_corr": float(mono),
+            "non_shortcut": float(non_shortcut),
+            "mean_dti": float(np.nanmean(path_dti)) if np.any(np.isfinite(path_dti)) else float("nan"),
+            "path_dti": path_dti,
+            "step_boundary_strength": step_b,
+            "step_n_edges": step_e,
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+
+    # Deduplicate heavily overlapping paths (Jaccard > 0.7) unless endpoints are fixed
+    selected = []
+    for item in scored:
+        pset = set(item["path"])
+        if start_i is None and end_i is None:
+            too_close = any(
+                len(pset & set(prev["path"])) / max(1, len(pset | set(prev["path"]))) > 0.7
+                for prev in selected
+            )
+            if too_close:
+                continue
+        selected.append(item)
+        if len(selected) >= int(top_k):
+            break
+
+    adata.uns[f"{domain_key}_transition_series"] = selected
+    return selected
+
+
+def extract_domain_foci(
+    adata,
+    domain_id,
+    domain_key: str = "domain",
+    n_neighbors: int = 10,
+    max_dist: float = None,
+    min_focus_size: int = 30,
+    out_key: str = None,
+):
+    """Extract spatially discrete connected foci within a target domain.
+
+    Splits ``adata.obs[domain_key] == domain_id`` into spatially connected
+    foci using a distance-capped spatial kNN graph, filters out fragments below
+    ``min_focus_size``, and computes per-focus compactness (same-domain
+    neighbor fraction), mean ``TS`` / ``DTI`` / ``p_edge``, and centroids.
+    """
+    from scipy.spatial import cKDTree
+
+    coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+    labels = adata.obs[domain_key].astype(str).to_numpy()
+    target_str = str(domain_id)
+    idx_dom = np.flatnonzero(labels == target_str)
+    if out_key is None:
+        out_key = f"{domain_key}_{target_str}_foci"
+
+    foci_labels = np.full(adata.n_obs, "other", dtype=object)
+    if idx_dom.size < int(min_focus_size):
+        adata.obs[out_key] = pd.Categorical(foci_labels)
+        df_empty = pd.DataFrame(
+            columns=["focus_id", "n_spots", "compactness", "mean_ts", "mean_dti", "mean_p_edge", "centroid_x", "centroid_y"]
+        )
+        adata.uns[f"{out_key}_summary"] = df_empty
+        return df_empty
+
+    sub_coords = coords[idx_dom]
+    k_sub = min(int(n_neighbors), max(1, idx_dom.size - 1))
+    tree_sub = cKDTree(sub_coords)
+    dists_sub, nbrs_sub = tree_sub.query(sub_coords, k=k_sub + 1)
+    dists_sub = np.atleast_2d(dists_sub)[:, 1:]
+    nbrs_sub = np.atleast_2d(nbrs_sub)[:, 1:]
+
+    if max_dist is None:
+        nn1 = dists_sub[:, 0]
+        pos = nn1[nn1 > 1e-12]
+        med_nn1 = float(np.median(pos)) if pos.size > 0 else 1.0
+        max_dist_eff = 3.0 * med_nn1
+    else:
+        max_dist_eff = float(max_dist)
+
+    rows_g = np.repeat(np.arange(idx_dom.size, dtype=np.int64), k_sub)
+    cols_g = nbrs_sub.ravel()
+    keep_e = dists_sub.ravel() <= max_dist_eff
+    adj = csr_matrix(
+        (np.ones(int(np.sum(keep_e)), dtype=np.int8), (rows_g[keep_e], cols_g[keep_e])),
+        shape=(idx_dom.size, idx_dom.size),
+    )
+    adj = adj + adj.T
+    n_comp, comp_ids = connected_components(adj, directed=False)
+
+    # Full-tissue kNN for compactness calculation (same-domain neighbor fraction)
+    k_full = min(int(n_neighbors), max(1, adata.n_obs - 1))
+    tree_all = cKDTree(coords)
+    _, nbrs_all = tree_all.query(sub_coords, k=k_full + 1)
+    nbrs_all = np.atleast_2d(nbrs_all)[:, 1:]
+    same_dom_frac = (labels[nbrs_all] == target_str).mean(axis=1)
+
+    ts_vals = np.asarray(adata.obs[f"{domain_key}_TS"], dtype=np.float64) if f"{domain_key}_TS" in adata.obs else None
+    dti_vals = np.asarray(adata.obs[f"{domain_key}_DTI"], dtype=np.float64) if f"{domain_key}_DTI" in adata.obs else None
+    pe_vals = np.asarray(adata.obs["p_edge"], dtype=np.float64) if "p_edge" in adata.obs else None
+
+    comp_sizes = [(c, int(np.sum(comp_ids == c))) for c in range(n_comp)]
+    comp_sizes = [(c, sz) for c, sz in comp_sizes if sz >= int(min_focus_size)]
+    comp_sizes.sort(key=lambda x: x[1], reverse=True)
+
+    summary_rows = []
+    for rank_i, (c_id, sz) in enumerate(comp_sizes, 1):
+        fid = f"Focus_{rank_i}"
+        loc_mask = comp_ids == c_id
+        glob_idx = idx_dom[loc_mask]
+        foci_labels[glob_idx] = fid
+        cen = coords[glob_idx].mean(axis=0)
+        summary_rows.append({
+            "focus_id": fid,
+            "n_spots": int(sz),
+            "compactness": float(same_dom_frac[loc_mask].mean()),
+            "mean_ts": float(np.nanmean(ts_vals[glob_idx])) if ts_vals is not None else float("nan"),
+            "mean_dti": float(np.nanmean(dti_vals[glob_idx])) if dti_vals is not None else float("nan"),
+            "mean_p_edge": float(np.nanmean(pe_vals[glob_idx])) if pe_vals is not None else float("nan"),
+            "centroid_x": float(cen[0]),
+            "centroid_y": float(cen[1]),
+        })
+
+    adata.obs[out_key] = pd.Categorical(foci_labels)
+    df_sum = pd.DataFrame(summary_rows)
+    adata.uns[f"{out_key}_summary"] = df_sum
+    return df_sum
+
+
+def analyze_focus_rings(
+    adata,
+    foci_key: str,
+    domain_key: str = "domain",
+    n_neighbors: int = 10,
+    max_hops: int = 5,
+    genes=None,
+    gene_sets: dict = None,
+    use_raw: bool = False,
+):
+    """Graph-based concentric ring topology analysis around discrete domain foci.
+
+    Expands outward from each focus core (``ring=0``) by ``1..max_hops`` steps
+    on the full-tissue spatial kNN graph, quantifying radial profiles of
+    transition entropy (``{domain_key}_TS``), boundary probability (``p_edge``),
+    surrounding domain composition, and optional gene/signature scores.
+    """
+    from scipy.spatial import cKDTree
+
+    if foci_key not in adata.obs:
+        raise KeyError(f"{foci_key!r} not found in adata.obs. Run extract_domain_foci first.")
+
+    coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+    n_obs = coords.shape[0]
+    foci_series = adata.obs[foci_key].astype(str).to_numpy()
+    focus_ids = sorted(
+        [f for f in set(foci_series.tolist()) if f not in ("other", "nan", "None", "")],
+        key=lambda s: int(s.split("_")[-1]) if "_" in s and s.split("_")[-1].isdigit() else s,
+    )
+
+    # Build symmetric spatial kNN adjacency matrix once
+    k_eff = min(int(n_neighbors), max(1, n_obs - 1))
+    tree = cKDTree(coords)
+    _, nbrs = tree.query(coords, k=k_eff + 1)
+    nbrs = np.atleast_2d(nbrs)[:, 1:]
+    src = np.repeat(np.arange(n_obs, dtype=np.int64), k_eff)
+    dst = nbrs.ravel()
+    G = csr_matrix((np.ones(src.size, dtype=np.int8), (src, dst)), shape=(n_obs, n_obs))
+    G = ((G + G.T) > 0).astype(np.int8).tocsr()
+
+    ts_vals = np.asarray(adata.obs[f"{domain_key}_TS"], dtype=np.float64) if f"{domain_key}_TS" in adata.obs else np.full(n_obs, np.nan)
+    pe_vals = np.asarray(adata.obs["p_edge"], dtype=np.float64) if "p_edge" in adata.obs else np.full(n_obs, np.nan)
+    dom_vals = adata.obs[domain_key].astype(str).to_numpy() if domain_key in adata.obs else None
+
+    # Pre-extract requested gene / signature vectors
+    expr_src = adata.raw if (use_raw and adata.raw is not None) else adata
+    feature_vecs = {}
+    if genes is not None:
+        for g in genes:
+            if g in expr_src.var_names:
+                col = expr_src[:, g].X
+                feature_vecs[g] = np.asarray(col.toarray() if sparse.issparse(col) else col, dtype=np.float64).ravel()
+    if gene_sets is not None:
+        for sname, glist in gene_sets.items():
+            valid_g = [g for g in glist if g in expr_src.var_names]
+            if valid_g:
+                sub = expr_src[:, valid_g].X
+                arr = np.asarray(sub.toarray() if sparse.issparse(sub) else sub, dtype=np.float64)
+                feature_vecs[sname] = arr.mean(axis=1)
+
+    ring_map = np.full(n_obs, -1, dtype=np.int32)
+    per_focus_rows = []
+    focus_contrast_rows = []
+
+    for fid in focus_ids:
+        visited = (foci_series == fid)
+        frontier = visited.copy()
+        ring_indices = {0: np.flatnonzero(frontier)}
+        ring_map[ring_indices[0]] = 0
+
+        for h in range(1, int(max_hops) + 1):
+            nxt = (G @ frontier.astype(np.int8)) > 0
+            nxt = nxt & (~visited)
+            idx_h = np.flatnonzero(nxt)
+            ring_indices[h] = idx_h
+            # Record nearest ring for global spatial visualization
+            unassigned_ring = (ring_map[idx_h] < 0) | (ring_map[idx_h] > h)
+            ring_map[idx_h[unassigned_ring]] = h
+            visited |= nxt
+            frontier = nxt
+            if idx_h.size == 0:
+                break
+
+        r0_ts = float(np.nanmean(ts_vals[ring_indices[0]])) if ring_indices[0].size > 0 else float("nan")
+        r1_idx = ring_indices.get(1, np.array([], dtype=np.int64))
+        r1_ts = float(np.nanmean(ts_vals[r1_idx])) if r1_idx.size > 0 else float("nan")
+        r0_pe = float(np.nanmean(pe_vals[ring_indices[0]])) if ring_indices[0].size > 0 else float("nan")
+        r1_pe = float(np.nanmean(pe_vals[r1_idx])) if r1_idx.size > 0 else float("nan")
+
+        outer_dom = "none"
+        if dom_vals is not None and r1_idx.size > 0:
+            vals_r1, cnts_r1 = np.unique(dom_vals[r1_idx], return_counts=True)
+            outer_dom = str(vals_r1[int(np.argmax(cnts_r1))])
+
+        focus_contrast_rows.append({
+            "focus_id": fid,
+            "n_core": int(ring_indices[0].size),
+            "n_ring1": int(r1_idx.size),
+            "ring0_ts": r0_ts,
+            "ring1_ts": r1_ts,
+            "ts_contrast_r1_minus_r0": r1_ts - r0_ts,
+            "ring0_p_edge": r0_pe,
+            "ring1_p_edge": r1_pe,
+            "p_edge_contrast_r1_minus_r0": r1_pe - r0_pe,
+            "dominant_ring1_domain": outer_dom,
+        })
+
+        for h in range(0, int(max_hops) + 1):
+            idx_h = ring_indices.get(h, np.array([], dtype=np.int64))
+            if idx_h.size == 0:
+                continue
+            row = {
+                "focus_id": fid,
+                "ring": int(h),
+                "n_spots": int(idx_h.size),
+                "mean_ts": float(np.nanmean(ts_vals[idx_h])),
+                "mean_p_edge": float(np.nanmean(pe_vals[idx_h])),
+            }
+            for fname, vec in feature_vecs.items():
+                row[fname] = float(np.nanmean(vec[idx_h]))
+            per_focus_rows.append(row)
+
+    df_per_focus = pd.DataFrame(per_focus_rows)
+    df_contrast = pd.DataFrame(focus_contrast_rows)
+
+    # Aggregate mean + SEM across foci per ring
+    summary_rows = []
+    if len(df_per_focus) > 0:
+        feat_cols = ["mean_ts", "mean_p_edge"] + list(feature_vecs.keys())
+        for h, grp in df_per_focus.groupby("ring"):
+            row = {
+                "ring": int(h),
+                "n_foci": int(len(grp)),
+                "total_spots": int(grp["n_spots"].sum()),
+            }
+            for col in feat_cols:
+                vals = grp[col].dropna().to_numpy(dtype=np.float64)
+                row[col] = float(np.mean(vals)) if vals.size > 0 else float("nan")
+                row[f"{col}_sem"] = float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size > 1 else 0.0
+            summary_rows.append(row)
+    df_summary = pd.DataFrame(summary_rows)
+
+    ring_col = f"{foci_key}_ring"
+    adata.obs[ring_col] = ring_map
+    res = {
+        "summary": df_summary,
+        "per_focus": df_per_focus,
+        "focus_contrast": df_contrast,
+        "ring_col": ring_col,
+        "foci_key": foci_key,
+    }
+    adata.uns[f"{foci_key}_rings"] = res
+    return res

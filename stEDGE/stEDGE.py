@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 import pandas as pd
 import scanpy as sc
@@ -202,6 +202,7 @@ class StEDGE:
         self.defaults_stage2 = DEFAULTS_STAGE2.copy()
         self.defaults_stage3 = DEFAULTS_STAGE3.copy()
         self.defaults_stage4 = DEFAULTS_STAGE4.copy()
+        self.platform = None
         self.gene_tree = None
         if self.output_dir is not None:
             os.makedirs(self.output_dir, exist_ok=True)
@@ -229,9 +230,118 @@ class StEDGE:
             valid = ", ".join(sorted(PLATFORM_PRESETS.keys()))
             raise ValueError(f"Unknown platform preset {platform!r}. Choose from: {valid}.")
         inst = cls(output_dir=output_dir, verbose=verbose)
+        inst.platform = key
         for stage, overrides in PLATFORM_PRESETS[key].items():
             inst.set_defaults(stage, **overrides)
         return inst
+
+    def preprocess(
+        self,
+        adata: sc.AnnData,
+        platform: Optional[str] = None,
+        n_top_genes: Optional[int] = None,
+        n_comps: int = 50,
+        n_scales: int = 4,
+        nn_para: float = 15,
+        leiden_resolution: Optional[float] = None,
+        group_norm: Union[bool, str] = "auto",
+        random_state: int = 0,
+        copy: bool = False,
+    ) -> sc.AnnData:
+        """Platform-aware preprocessing entry point for stEDGE.
+
+        Automatically prepares ``adata.raw``, ``adata.layers["counts"]``, and
+        ``adata.obsm["X_pca"]`` (using multiscale concentric neighborhood
+        representation on cell/bead-resolved platforms such as Slide-seqV2 and
+        Xenium, and HVG + normalize + log1p + PCA on spot/bin platforms).
+
+        Parameters
+        ----------
+        adata : AnnData
+            Raw or count-level spatial transcriptomics AnnData with ``obsm["spatial"]``.
+        platform : {"auto", "stereo-seq", "visium", "slide-seqv2", "xenium"} or None
+            Platform strategy. If None, uses ``self.platform`` (when created via
+            ``StEDGE.from_preset``) or ``"auto"``.
+        n_top_genes : int or None
+            Number of HVGs (defaults to 3000 for Visium/Stereo-seq, 4000 for
+            Slide-seqV2, and None/all genes for targeted panels like Xenium).
+        n_comps : int, default 50
+            Number of PCA components.
+        n_scales : int, default 4
+            Concentric spatial scales for high-resolution platforms.
+        nn_para : float, default 15
+            Base spatial radius for ``util_multi_scale.radius_representation``.
+        leiden_resolution : float or None
+            Initial cell-type clustering resolution for high-resolution platforms
+            (defaults to 3.0 for Slide-seqV2, 2.0 for Xenium).
+        group_norm : bool or "auto", default "auto"
+            Passed to ``util_multi_scale.radius_representation``.
+        random_state : int, default 0
+            Random seed for PCA, neighbors, and Leiden.
+        copy : bool, default False
+            If True, operates on and returns a copy of ``adata``.
+        """
+        from . import util_multi_scale
+
+        if copy:
+            adata = adata.copy()
+        adata.var_names_make_unique()
+        if adata.raw is None:
+            adata.raw = adata.copy()
+        if "counts" not in adata.layers:
+            adata.layers["counts"] = adata.X.copy()
+
+        plat = platform if platform is not None else (self.platform or "auto")
+        key = plat.strip().lower().replace("_", "-").replace("10x ", "")
+        if key == "auto":
+            if adata.n_obs >= 25000:
+                key = "xenium" if adata.n_vars <= 2000 else "slide-seqv2"
+            else:
+                key = "visium"
+            self._log(f">>> StEDGE.preprocess(platform='auto') -> detected '{key}' (n_obs={adata.n_obs}, n_vars={adata.n_vars}).")
+
+        if key in ("stereo-seq", "visium"):
+            sc.pp.filter_genes(adata, min_cells=5)
+            sc.pp.filter_genes(adata, min_counts=5)
+            ntop = min(int(n_top_genes or 3000), adata.n_vars)
+            try:
+                sc.pp.highly_variable_genes(adata, flavor="seurat_v3", n_top_genes=ntop)
+            except Exception:
+                sc.pp.highly_variable_genes(adata, flavor="seurat", n_top_genes=ntop)
+            sc.pp.normalize_total(adata, target_sum=1e4)
+            sc.pp.log1p(adata)
+            n_hvg = int(adata.var["highly_variable"].sum())
+            k_pca = max(2, min(int(n_comps), adata.n_obs - 1, n_hvg - 1))
+            sc.pp.pca(adata, n_comps=k_pca, mask_var="highly_variable", svd_solver="arpack", random_state=random_state)
+        elif key in ("slide-seqv2", "xenium"):
+            if key == "slide-seqv2":
+                ntop = min(int(n_top_genes or 4000), adata.n_vars)
+                if adata.n_vars > ntop:
+                    try:
+                        sc.pp.highly_variable_genes(adata, flavor="seurat_v3", n_top_genes=ntop)
+                    except Exception:
+                        sc.pp.highly_variable_genes(adata, flavor="seurat", n_top_genes=ntop)
+                sc.pp.normalize_total(adata, inplace=True)
+            else:
+                sc.pp.normalize_total(adata, inplace=True)
+                sc.pp.log1p(adata)
+            k_pca = max(2, min(int(n_comps), adata.n_obs - 1, adata.n_vars - 1))
+            sc.pp.pca(adata, n_comps=k_pca, random_state=random_state)
+            sc.pp.neighbors(adata, random_state=random_state)
+            res = float(leiden_resolution) if leiden_resolution is not None else (3.0 if key == "slide-seqv2" else 2.0)
+            sc.tl.leiden(adata, resolution=res, flavor="leidenalg", random_state=random_state)
+            util_multi_scale.radius_representation(
+                adata,
+                use_rep="leiden",
+                n_scales=int(n_scales),
+                nn_para=float(nn_para),
+                group_norm=group_norm,
+            )
+        else:
+            valid = ", ".join(["auto", *sorted(PLATFORM_PRESETS.keys())])
+            raise ValueError(f"Unknown platform {platform!r}. Choose from: {valid}.")
+
+        return adata
 
     def _merge(self, defaults: dict, kwargs: dict, stage_name: str = "") -> dict:
         """Merge kwargs over defaults and warn on unrecognized parameter names."""

@@ -1590,3 +1590,332 @@ def batch_plot_gene_tree_results(
     )
 
     print("\nBatch Processing Completed!")
+
+
+# ============================================================================
+# Parent-Shared vs Branch-Specific Program Decoupling & Cross-Section Projection
+# ============================================================================
+
+
+def extract_parent_vs_branch_programs(
+    adata,
+    gene_tree: dict,
+    node_id: str,
+    top_n: int = 20,
+    min_shared_frac: float = 0.6,
+    use_raw: bool = False,
+):
+    """Explicitly decouple parent-shared backbone genes from branch-specific programs.
+
+    For an internal hierarchy node (e.g. ``"coarse:2"`` or ``"root"``):
+    - **Parent-shared backbone**: genes enriched in the parent compartment
+      relative to the rest of the tissue that are consistently expressed across
+      child branches (high cross-sibling consistency, low exclusivity).
+    - **Branch-specific determinants**: for each child edge branching from
+      ``node_id``, genes with high positive task weight and maximal exclusive
+      margin ``w_{c,g} - max_{c' != c} w_{c',g}``.
+
+    Returns
+    -------
+    dict
+        ``node_id``, ``children``, ``parent_shared`` (DataFrame),
+        ``branch_specific`` (dict of child_id -> DataFrame), and
+        ``weight_matrix`` (DataFrame of sibling task weights).
+    """
+    ti = gene_tree.get("task_info", pd.DataFrame())
+    genes = np.asarray(gene_tree.get("var_names", gene_tree.get("genes")), dtype=str)
+    W = np.asarray(gene_tree["W"], dtype=np.float64)
+
+    sub_ti = ti[ti["node_id"] == str(node_id)]
+    if len(sub_ti) == 0:
+        raise ValueError(
+            f"Internal node {node_id!r} not found in gene_tree['task_info']['node_id']. "
+            f"Available: {sorted(ti['node_id'].unique().tolist()) if len(ti) > 0 else []}"
+        )
+
+    children = sub_ti["child_id"].tolist()
+    task_indices = sub_ti.index.to_numpy(dtype=np.int64)
+    W_sib = W[task_indices]  # (C, G)
+    weight_df = pd.DataFrame(W_sib, index=children, columns=genes)
+
+    # Branch-specific determinants via exclusive margin across sibling tasks
+    branch_specific = {}
+    for ci, child_id in enumerate(children):
+        w_c = W_sib[ci]
+        if len(children) > 1:
+            other_max = np.max(np.delete(W_sib, ci, axis=0), axis=0)
+        else:
+            other_max = np.zeros_like(w_c)
+        margin = w_c - other_max
+        df_c = pd.DataFrame({
+            "gene": genes,
+            "weight": w_c,
+            "max_sibling_weight": other_max,
+            "exclusivity_margin": margin,
+        })
+        df_c = df_c[df_c["weight"] > 0].sort_values("exclusivity_margin", ascending=False).head(int(top_n)).reset_index(drop=True)
+        branch_specific[child_id] = df_c
+
+    # Parent-shared backbone: parent enrichment + consistent expression across children
+    src = adata.raw if (use_raw and adata.raw is not None) else adata
+    valid_mask = np.isin(genes, src.var_names)
+    g_use = genes[valid_mask]
+    X_sub = src[:, g_use].X
+    X_arr = np.asarray(X_sub.toarray() if sparse.issparse(X_sub) else X_sub, dtype=np.float64)
+
+    # Identify spots in each child branch
+    child_masks = []
+    for cid in children:
+        lvl, lbl = cid.split(":", 1)
+        col = "domain_coarse" if lvl == "coarse" else lvl
+        child_masks.append(adata.obs[col].astype(str).to_numpy() == lbl)
+    parent_mask = np.logical_or.reduce(child_masks)
+    rest_mask = ~parent_mask
+
+    mean_parent = X_arr[parent_mask].mean(axis=0) if np.any(parent_mask) else np.zeros(len(g_use))
+    mean_rest = X_arr[rest_mask].mean(axis=0) if np.any(rest_mask) else np.zeros(len(g_use))
+    parent_lfc = np.log2((mean_parent + 1e-4) / (mean_rest + 1e-4))
+
+    child_means = np.vstack([
+        X_arr[m].mean(axis=0) if np.any(m) else np.zeros(len(g_use))
+        for m in child_masks
+    ])  # (C, G_use)
+    min_c = child_means.min(axis=0)
+    max_c = child_means.max(axis=0)
+    consistency = np.divide(min_c, max_c, out=np.zeros_like(min_c), where=max_c > 1e-6)
+    shared_frac = (child_means > (mean_rest[None, :] + 1e-6)).mean(axis=0)
+
+    # Parent edge weight if node_id itself is a non-root child of an upper level
+    parent_w = np.zeros(len(g_use), dtype=np.float64)
+    er = gene_tree.get("edge_rank_bc", gene_tree.get("edge_rank", {}))
+    if str(node_id) in er:
+        df_pw = er[str(node_id)]
+        wcol = "weight_bc" if "weight_bc" in df_pw.columns else "weight"
+        pmap = dict(zip(df_pw["gene"].astype(str), df_pw[wcol].astype(float)))
+        parent_w = np.array([pmap.get(g, 0.0) for g in g_use], dtype=np.float64)
+
+    # Exclusivity penalty: penalize genes dominated by only one sibling
+    W_sib_use = W_sib[:, valid_mask]
+    sib_excl = np.max(W_sib_use, axis=0) - np.median(W_sib_use, axis=0) if W_sib_use.shape[0] > 1 else np.zeros(len(g_use))
+
+    # Shared score rewards high parent enrichment, high cross-sibling consistency, and positive parent weight
+    shared_score = np.maximum(parent_lfc, 0.0) * consistency * (1.0 + np.maximum(parent_w, 0.0) * 5.0) / (1.0 + np.maximum(sib_excl, 0.0) * 5.0)
+    df_shared = pd.DataFrame({
+        "gene": g_use,
+        "shared_score": shared_score,
+        "parent_weight": parent_w,
+        "parent_log2fc": parent_lfc,
+        "sibling_consistency": consistency,
+        "shared_child_frac": shared_frac,
+        "mean_parent": mean_parent,
+        "mean_rest": mean_rest,
+    })
+    df_shared = (
+        df_shared[(df_shared["parent_log2fc"] > 0) & (df_shared["shared_child_frac"] >= float(min_shared_frac))]
+        .sort_values("shared_score", ascending=False)
+        .head(int(top_n))
+        .reset_index(drop=True)
+    )
+
+    return {
+        "node_id": str(node_id),
+        "children": children,
+        "parent_shared": df_shared,
+        "branch_specific": branch_specific,
+        "weight_matrix": weight_df,
+    }
+
+
+def project_gene_tree(
+    adata_target,
+    gene_tree: dict,
+    edge_ids=None,
+    res_key: str = "edge_rank_bc",
+    top_k: int = 30,
+    target_domain_key: str = "domain",
+    use_raw: bool = False,
+    zscore: bool = True,
+):
+    """Project trained Stage 4 multiscale gene programs onto an independent section.
+
+    Projects fixed positive-weight edge gene programs from ``gene_tree`` onto
+    ``adata_target`` without gene re-selection, computes spot-level projected
+    module scores, and (when ``target_domain_key`` is present) evaluates
+    domain-by-program correspondence and cross-section transfer AUROC.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    er = gene_tree.get(res_key, gene_tree.get("edge_rank", {}))
+    if edge_ids is None:
+        edge_ids = list(er.keys())
+    else:
+        edge_ids = [e for e in edge_ids if e in er]
+    if not edge_ids:
+        raise ValueError("No valid edge_ids found in gene_tree.")
+
+    src = adata_target.raw if (use_raw and adata_target.raw is not None) else adata_target
+    var_to_idx = {str(g): i for i, g in enumerate(src.var_names)}
+    X_full = src.X
+
+    scores_dict = {}
+    n_matched = {}
+    for eid in edge_ids:
+        df_e = er[eid]
+        wcol = "weight_bc" if "weight_bc" in df_e.columns else "weight"
+        df_pos = df_e[df_e[wcol] > 0].sort_values(wcol, ascending=False)
+        if top_k is not None:
+            df_pos = df_pos.head(int(top_k))
+        matched_idx = []
+        matched_w = []
+        for g, w in zip(df_pos["gene"].astype(str), df_pos[wcol].astype(float)):
+            if g in var_to_idx:
+                matched_idx.append(var_to_idx[g])
+                matched_w.append(w)
+        n_matched[eid] = len(matched_idx)
+        if not matched_idx:
+            scores_dict[eid] = np.zeros(adata_target.n_obs, dtype=np.float64)
+            continue
+
+        X_m = X_full[:, matched_idx]
+        X_m = np.asarray(X_m.toarray() if sparse.issparse(X_m) else X_m, dtype=np.float64)
+        if zscore:
+            mu = X_m.mean(axis=0, keepdims=True)
+            sd = X_m.std(axis=0, keepdims=True)
+            X_m = np.divide(X_m - mu, sd, out=np.zeros_like(X_m), where=sd > 1e-8)
+        w_arr = np.asarray(matched_w, dtype=np.float64)
+        w_arr = w_arr / max(np.sum(np.abs(w_arr)), 1e-12)
+        scores_dict[eid] = X_m @ w_arr
+
+    scores_df = pd.DataFrame(scores_dict, index=adata_target.obs_names)
+    adata_target.obsm["projected_edge_scores"] = scores_df
+
+    domain_matrix = None
+    matches_df = pd.DataFrame()
+    if target_domain_key is not None and target_domain_key in adata_target.obs:
+        t_doms = adata_target.obs[target_domain_key].astype(str)
+        domain_matrix = scores_df.groupby(t_doms, observed=False).mean()
+        # Sort target domains numerically if possible
+        dom_order = sorted(
+            domain_matrix.index.tolist(),
+            key=lambda s: (0, int(s)) if str(s).isdigit() else (1, str(s)),
+        )
+        domain_matrix = domain_matrix.loc[dom_order]
+
+        match_rows = []
+        t_arr = t_doms.to_numpy()
+        for eid in edge_ids:
+            col_means = domain_matrix[eid]
+            best_dom = str(col_means.idxmax())
+            best_val = float(col_means.max())
+            others = col_means.drop(index=best_dom)
+            second_val = float(others.max()) if len(others) > 0 else 0.0
+            y_bin = (t_arr == best_dom).astype(np.int8)
+            sc_vec = scores_df[eid].to_numpy()
+            auc = float(roc_auc_score(y_bin, sc_vec)) if len(np.unique(y_bin)) == 2 else float("nan")
+            match_rows.append({
+                "source_edge": eid,
+                "best_target_domain": best_dom,
+                "mean_score": best_val,
+                "margin_over_second": best_val - second_val,
+                "transfer_auroc": auc,
+                "n_genes_used": int(n_matched[eid]),
+            })
+        matches_df = pd.DataFrame(match_rows)
+
+    return {
+        "scores": scores_df,
+        "domain_matrix": domain_matrix,
+        "matches": matches_df,
+        "n_matched_genes": n_matched,
+    }
+
+
+def plot_cross_section_projection(
+    adata_src,
+    adata_tgt,
+    gene_tree: dict,
+    proj_res: dict,
+    edge_ids,
+    res_key: str = "edge_rank_bc",
+    top_k: int = 30,
+    spot_size_src: float = None,
+    spot_size_tgt: float = None,
+    cmap: str = "RdYlBu_r",
+    save_path=None,
+    show: bool = True,
+):
+    """Side-by-side spatial visualization of source vs projected target section programs."""
+    edge_ids = list(edge_ids)
+    n_edges = len(edge_ids)
+    coords_s = np.asarray(adata_src.obsm["spatial"], dtype=np.float64)
+    coords_t = np.asarray(adata_tgt.obsm["spatial"], dtype=np.float64)
+    if spot_size_src is None:
+        spot_size_src = max(1.5, min(28.0, 20000.0 / max(coords_s.shape[0], 1)))
+    if spot_size_tgt is None:
+        spot_size_tgt = max(1.5, min(28.0, 20000.0 / max(coords_t.shape[0], 1)))
+
+    # Compute source scores with identical z-scored top_k linear projection for apples-to-apples comparison
+    src_proj = project_gene_tree(
+        adata_src, gene_tree, edge_ids=edge_ids, res_key=res_key,
+        top_k=top_k, target_domain_key=None, zscore=True,
+    )
+    src_scores = src_proj["scores"]
+    tgt_scores = proj_res["scores"]
+    matches_df = proj_res.get("matches", pd.DataFrame())
+    match_map = (
+        dict(zip(matches_df["source_edge"], zip(matches_df["best_target_domain"], matches_df["transfer_auroc"])))
+        if len(matches_df) > 0
+        else {}
+    )
+
+    fig, axes = plt.subplots(2, n_edges, figsize=(4.2 * n_edges, 7.6), dpi=200)
+    if n_edges == 1:
+        axes = np.array([[axes[0]], [axes[1]]])
+
+    for col_i, eid in enumerate(edge_ids):
+        s_val = src_scores[eid].to_numpy()
+        t_val = tgt_scores[eid].to_numpy()
+        vlim = max(
+            float(np.quantile(np.abs(s_val), 0.98)),
+            float(np.quantile(np.abs(t_val), 0.98)),
+            1e-6,
+        )
+
+        ax_top = axes[0, col_i]
+        sc1 = ax_top.scatter(
+            coords_s[:, 0], coords_s[:, 1], c=s_val, cmap=cmap,
+            vmin=-vlim, vmax=vlim, s=spot_size_src, edgecolors="none",
+        )
+        ax_top.invert_yaxis()
+        ax_top.set_aspect("equal")
+        ax_top.set_xticks([])
+        ax_top.set_yticks([])
+        for sp_name in ("top", "right", "bottom", "left"):
+            ax_top.spines[sp_name].set_visible(False)
+        ax_top.set_title(f"Source: {eid}", fontsize=10)
+        fig.colorbar(sc1, ax=ax_top, fraction=0.046, pad=0.03)
+
+        ax_bot = axes[1, col_i]
+        sc2 = ax_bot.scatter(
+            coords_t[:, 0], coords_t[:, 1], c=t_val, cmap=cmap,
+            vmin=-vlim, vmax=vlim, s=spot_size_tgt, edgecolors="none",
+        )
+        ax_bot.invert_yaxis()
+        ax_bot.set_aspect("equal")
+        ax_bot.set_xticks([])
+        ax_bot.set_yticks([])
+        for sp_name in ("top", "right", "bottom", "left"):
+            ax_bot.spines[sp_name].set_visible(False)
+        if eid in match_map:
+            bdom, bauc = match_map[eid]
+            ax_bot.set_title(f"Target proj -> D{bdom} (AUC={bauc:.2f})", fontsize=10)
+        else:
+            ax_bot.set_title(f"Target projected: {eid}", fontsize=10)
+        fig.colorbar(sc2, ax=ax_bot, fraction=0.046, pad=0.03)
+
+    plt.tight_layout()
+    if save_path:
+        fig.savefig(save_path, bbox_inches="tight", dpi=200)
+    if show:
+        plt.show()
+    return fig, axes

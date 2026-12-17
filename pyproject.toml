@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stEDGE"
-version = "1.2.1"
+version = "1.2.2"
 description = "Edge-guided multiscale reconstruction of hierarchical spatial domains and transition interfaces in spatial transcriptomics"
 readme = "README_PYPI.md"
 requires-python = ">=3.10"

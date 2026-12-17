@@ -1865,3 +1865,223 @@ def plot_domain_tree_spatial(
                     plt.show()
 
     return fig, ax, saved_path
+
+
+def plot_transition_series(
+    adata,
+    series=None,
+    domain_key: str = "domain",
+    spot_size: float = None,
+    cmap: str = "plasma",
+    figsize=(11.0, 4.4),
+    save_path=None,
+    show: bool = True,
+):
+    """Visualize an ordered spatial transition series and its DTI/boundary profile.
+
+    Parameters
+    ----------
+    adata : AnnData
+    series : list[str] or dict or None
+        Ordered list of domain labels (e.g. ``["5", "9", "7", "4", "13"]``), a
+        result dict from ``utils.find_transition_series``, or ``None`` to plot
+        the top series stored in ``adata.uns[f"{domain_key}_transition_series"]``.
+    """
+    if series is None:
+        key = f"{domain_key}_transition_series"
+        if key not in adata.uns or len(adata.uns[key]) == 0:
+            raise ValueError(f"No transition series found in adata.uns[{key!r}].")
+        series_info = adata.uns[key][0]
+        path = [str(d) for d in series_info["path"]]
+    elif isinstance(series, dict):
+        series_info = series
+        path = [str(d) for d in series["path"]]
+    else:
+        path = [str(d) for d in series]
+        series_info = None
+
+    coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+    labels = adata.obs[domain_key].astype(str).to_numpy()
+    n_obs = coords.shape[0]
+    if spot_size is None:
+        spot_size = max(2.0, min(32.0, 22000.0 / max(n_obs, 1)))
+
+    L = len(path)
+    cm = plt.get_cmap(cmap)
+    step_colors = [cm(t / max(1, L - 1)) for t in range(L)]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize, dpi=200, gridspec_kw={"width_ratios": [1.25, 1.0]})
+
+    # Left: spatial tissue with ordered transition series + centroid trajectory arrows
+    in_series = np.isin(labels, path)
+    ax1.scatter(
+        coords[~in_series, 0], coords[~in_series, 1],
+        c="#e5e5e5", s=spot_size * 0.65, alpha=0.35, edgecolors="none",
+    )
+    centroids = []
+    for idx_s, d in enumerate(path):
+        m = labels == d
+        if np.any(m):
+            ax1.scatter(
+                coords[m, 0], coords[m, 1],
+                color=step_colors[idx_s], s=spot_size * 1.1, alpha=0.9,
+                edgecolors="none", label=f"Step {idx_s + 1}: D{d}",
+            )
+            centroids.append(coords[m].mean(axis=0))
+        else:
+            centroids.append(np.array([np.nan, np.nan]))
+
+    # Directed arrows connecting successive centroids
+    for t in range(L - 1):
+        c1, c2 = centroids[t], centroids[t + 1]
+        if np.all(np.isfinite(c1)) and np.all(np.isfinite(c2)):
+            ax1.annotate(
+                "",
+                xy=(c2[0], c2[1]),
+                xytext=(c1[0], c1[1]),
+                arrowprops=dict(arrowstyle="-|>,head_width=0.35,head_length=0.5", color="black", lw=1.8, alpha=0.85),
+                zorder=10,
+            )
+    for t, (d, c) in enumerate(zip(path, centroids)):
+        if np.all(np.isfinite(c)):
+            ax1.text(
+                c[0], c[1], f"{d}",
+                fontsize=9, fontweight="bold", color="white", ha="center", va="center", zorder=12,
+                bbox=dict(boxstyle="circle,pad=0.25", fc=step_colors[t], ec="black", lw=0.8),
+            )
+
+    ax1.invert_yaxis()
+    ax1.set_aspect("equal")
+    ax1.set_xticks([])
+    ax1.set_yticks([])
+    for sp_name in ("top", "right", "bottom", "left"):
+        ax1.spines[sp_name].set_visible(False)
+    chain_str = " -> ".join(path)
+    title_extra = f" (mono r={series_info['mono_corr']:.2f})" if (series_info and "mono_corr" in series_info) else ""
+    ax1.set_title(f"Transition Series: {chain_str}{title_extra}", fontsize=10)
+    ax1.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.0, 1.0), fontsize=8, markerscale=1.4)
+
+    # Right: DTI and inter-step boundary strength profile along the series
+    x_pos = np.arange(L)
+    dti_key = f"{domain_key}_DTI"
+    if series_info and "path_dti" in series_info:
+        dti_vals = np.asarray(series_info["path_dti"], dtype=np.float64)
+    elif dti_key in adata.obs:
+        dti_obs = np.asarray(adata.obs[dti_key], dtype=np.float64)
+        dti_vals = np.array([float(np.nanmean(dti_obs[labels == d])) if np.any(labels == d) else np.nan for d in path])
+    else:
+        dti_vals = np.full(L, np.nan)
+
+    if np.any(np.isfinite(dti_vals)):
+        ax2.plot(x_pos, dti_vals, "-o", color="#d62728", lw=2.2, ms=7, label="Domain DTI")
+    if series_info and "step_boundary_strength" in series_info:
+        b_vals = np.asarray(series_info["step_boundary_strength"], dtype=np.float64)
+        ax2.plot(x_pos[:-1] + 0.5, b_vals, "--s", color="#1f77b4", lw=1.8, ms=6, label="Step boundary strength")
+
+    ax2.set_xticks(x_pos)
+    ax2.set_xticklabels([f"D{d}" for d in path], fontsize=9)
+    ax2.set_xlabel("Ordered Domain Progression", fontsize=9)
+    ax2.set_ylabel("DTI / Boundary Strength", fontsize=9)
+    ax2.set_title("Transition Stability Profile Along Axis", fontsize=10)
+    ax2.grid(alpha=0.25, ls=":")
+    ax2.legend(frameon=False, fontsize=8)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    if save_path:
+        fig.savefig(save_path, bbox_inches="tight", dpi=200)
+    if show:
+        plt.show()
+    return fig, (ax1, ax2)
+
+
+def plot_focus_rings(
+    adata,
+    ring_res: dict,
+    spot_size: float = None,
+    feature_col: str = None,
+    figsize=(12.0, 4.3),
+    save_path=None,
+    show: bool = True,
+):
+    """Spatial & radial verification plot for core-ring topology around compact foci."""
+    coords = np.asarray(adata.obsm["spatial"], dtype=np.float64)
+    n_obs = coords.shape[0]
+    if spot_size is None:
+        spot_size = max(1.2, min(20.0, 22000.0 / max(n_obs, 1)))
+
+    ring_col = ring_res["ring_col"]
+    df_sum = ring_res["summary"]
+    df_pf = ring_res["per_focus"]
+    ring_vals = np.asarray(adata.obs[ring_col], dtype=np.int32)
+    max_r = int(df_sum["ring"].max()) if len(df_sum) > 0 else 1
+
+    ncols = 3 if (feature_col is not None and feature_col in df_sum.columns) else 2
+    fig, axes = plt.subplots(1, ncols, figsize=figsize, dpi=200)
+    ax1, ax2 = axes[0], axes[1]
+
+    # Panel 1: Spatial concentric rings
+    bg = ring_vals < 0
+    ax1.scatter(coords[bg, 0], coords[bg, 1], c="#e6e6e6", s=spot_size * 0.5, alpha=0.3, edgecolors="none")
+    cm = plt.get_cmap("viridis_r")
+    for h in range(max_r, -1, -1):
+        m = ring_vals == h
+        if np.any(m):
+            c = "#d62728" if h == 0 else cm(h / max(1, max_r))
+            lbl = "Core (Ring 0)" if h == 0 else f"Ring {h}"
+            ax1.scatter(coords[m, 0], coords[m, 1], color=c, s=spot_size * (1.3 if h == 0 else 0.9), alpha=0.85, edgecolors="none", label=lbl)
+    ax1.invert_yaxis()
+    ax1.set_aspect("equal")
+    ax1.set_xticks([])
+    ax1.set_yticks([])
+    for sp_name in ("top", "right", "bottom", "left"):
+        ax1.spines[sp_name].set_visible(False)
+    ax1.set_title("Spatial Core-Ring Topology", fontsize=10)
+    ax1.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.0, 1.0), fontsize=8, markerscale=1.8)
+
+    # Panel 2: Radial TS & p_edge profile across rings
+    if len(df_sum) > 0:
+        r_x = df_sum["ring"].to_numpy()
+        for fid, grp in df_pf.groupby("focus_id"):
+            ax2.plot(grp["ring"], grp["mean_ts"], color="#e76f51", alpha=0.25, lw=1.0)
+        ax2.errorbar(
+            r_x, df_sum["mean_ts"], yerr=df_sum["mean_ts_sem"],
+            fmt="-o", color="#d62728", lw=2.2, ms=6, capsize=3, label="Transition entropy (TS)",
+        )
+        ax2.errorbar(
+            r_x, df_sum["mean_p_edge"], yerr=df_sum["mean_p_edge_sem"],
+            fmt="--s", color="#1f77b4", lw=2.0, ms=5.5, capsize=3, label="Boundary prob (p_edge)",
+        )
+        ax2.set_xticks(r_x)
+    ax2.set_xlabel("Concentric Ring Hop (0 = Focus Core)", fontsize=9)
+    ax2.set_ylabel("Score", fontsize=9)
+    ax2.set_title("Radial Core -> Ring Entropy & Boundary Profile", fontsize=10)
+    ax2.grid(alpha=0.25, ls=":")
+    ax2.legend(frameon=False, fontsize=8)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    # Optional Panel 3: Gene / signature radial profile
+    if ncols == 3:
+        ax3 = axes[2]
+        for fid, grp in df_pf.groupby("focus_id"):
+            ax3.plot(grp["ring"], grp[feature_col], color="#2a9d8f", alpha=0.25, lw=1.0)
+        ax3.errorbar(
+            df_sum["ring"], df_sum[feature_col], yerr=df_sum[f"{feature_col}_sem"],
+            fmt="-o", color="#264653", lw=2.2, ms=6, capsize=3, label=feature_col,
+        )
+        ax3.set_xticks(df_sum["ring"])
+        ax3.set_xlabel("Concentric Ring Hop (0 = Focus Core)", fontsize=9)
+        ax3.set_ylabel(feature_col, fontsize=9)
+        ax3.set_title(f"Radial Expression: {feature_col}", fontsize=10)
+        ax3.grid(alpha=0.25, ls=":")
+        ax3.spines["top"].set_visible(False)
+        ax3.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    if save_path:
+        fig.savefig(save_path, bbox_inches="tight", dpi=200)
+    if show:
+        plt.show()
+    return fig, axes

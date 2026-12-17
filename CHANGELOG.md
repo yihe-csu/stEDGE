@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.2.2] - 2026-12-17
+
+- Code optimization and expanded downstream spatial analysis utilities (interface profiling, transition series, focus ring topology, cross-section gene program projection, and unified preprocessing).
+
 ## [1.2.1] - 2026-12-17
 
 - General code optimization and stability improvements across domain reconstruction and hierarchy analysis.
